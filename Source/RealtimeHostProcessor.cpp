@@ -384,9 +384,9 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     callbacksInFlight.fetch_add(1);
     struct Exit { std::atomic<unsigned>& count; ~Exit() { count.fetch_sub(1); } } exit { callbacksInFlight };
     if (processingSuspended.load()) { buffer.clear(); return; }
-    // The device can start delivering input while the saved chain is still loading.
+    // Keep the dry bypass path silent too, until the saved routing is ready.
     auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
-    if (!snapshot) { buffer.clear(); return; }
+    if (!snapshot || (snapshot->graphMode && !snapshot->routing)) { buffer.clear(); return; }
     const int channels = buffer.getNumChannels();
     if (channels > preparedHostChannels || channels == 0) { buffer.clear(); return; }
     lightHostModern::audioLimits::sanitize(buffer);
@@ -426,10 +426,7 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
         segmentMidi.clear();
         dropped += lightHostModern::copyBoundedMidi(segmentMidi, midiMessages, offset, count, -offset, midiCapacity);
         if (snapshot->graphMode)
-        {
-            if (snapshot->routing) snapshot->routing->process(segment, preparedInputChannels, preparedOutputChannels, processFailureCount);
-            else segment.clear();
-        }
+            snapshot->routing->process(segment, preparedInputChannels, preparedOutputChannels, processFailureCount);
         else for (auto& slot : snapshot->slots)
         {
             if (!slot || !slot->processor || !slot->prepared) continue;
