@@ -167,12 +167,45 @@ static void verifyBusQueryLatency()
     }
 }
 
+static void verifyStartupRouting()
+{
+    auto host = std::make_unique<RealtimeHostProcessor>();
+    host->setPlayConfigDetails(2, 2, 48000, 64);
+    host->prepareToPlay(48000, 64);
+    AudioBuffer<float> audio(2, 64);
+    MidiBuffer midi;
+    const auto processInput = [&] {
+        for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+            FloatVectorOperations::fill(audio.getWritePointer(channel), 0.25f, audio.getNumSamples());
+        host->processBlock(audio, midi);
+        return audio.getMagnitude(0, audio.getNumSamples());
+    };
+
+    for (int block = 0; block < 8; ++block)
+        require(processInput() == 0.0f, "Startup passed input before routing was ready");
+
+    auto disconnected = std::make_shared<ChainSnapshot>();
+    disconnected->graphMode = true;
+    disconnected->graph = lightHostModern::RoutingGraph::empty(2, 2);
+    host->publishSnapshot(disconnected);
+    require(processInput() == 0.0f, "Disconnected Chain passed input");
+
+    auto connected = std::make_shared<ChainSnapshot>();
+    connected->graphMode = true;
+    connected->graph = lightHostModern::RoutingGraph::empty(2, 2);
+    connected->graph.edges.push_back({"stereo", "audio-in", "audio-out", 0, 0, 2, 2});
+    host->publishSnapshot(connected);
+    for (int block = 0; block < 8; ++block) processInput();
+    require(processInput() == 0.25f, "Published stereo route did not pass input");
+}
+
 int main()
 {
     try
     {
         ScopedJuceInitialiser_GUI juce;
         require(installRealtimeAllocationAudit(), "Release CRT allocation interception was not installed");
+        verifyStartupRouting();
         verifyBusQueryLatency();
         // Malicious latency and invalid samples must never reach buffers or the device.
         for (int latency : {-1, std::numeric_limits<int>::max(), 480001}) {
@@ -260,6 +293,7 @@ int main()
             output->setPlayConfigDetails(4, outputs, rate, 64);
             output->configureOutputChannels(physical);
             output->prepareToPlay(rate, 64);
+            output->publishSnapshot(std::make_shared<ChainSnapshot>());
             AudioBuffer<float> audio(4, 513); MidiBuffer events;
             output->prepareMidiBuffer(events);
             const auto process = [&] {

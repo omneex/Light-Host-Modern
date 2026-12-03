@@ -384,6 +384,9 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     callbacksInFlight.fetch_add(1);
     struct Exit { std::atomic<unsigned>& count; ~Exit() { count.fetch_sub(1); } } exit { callbacksInFlight };
     if (processingSuspended.load()) { buffer.clear(); return; }
+    // The device can start delivering input while the saved chain is still loading.
+    auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
+    if (!snapshot) { buffer.clear(); return; }
     const int channels = buffer.getNumChannels();
     if (channels > preparedHostChannels || channels == 0) { buffer.clear(); return; }
     lightHostModern::audioLimits::sanitize(buffer);
@@ -392,7 +395,6 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
                                 : buffer.getMagnitude(0, buffer.getNumSamples()), std::memory_order_relaxed);
     inputPresentation.process(lastInputLevel.load(std::memory_order_relaxed), buffer.getNumSamples(), currentSampleRate);
     if (collect) inputMidiEvents.fetch_add(static_cast<uint64>(midiMessages.getNumEvents()), std::memory_order_relaxed);
-    auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
     if (resumeFade.exchange(false)) resumeGain = 0.0f;
     const int destinationCapacity = &midiMessages == preparedMidiDestination ? midiCapacity : jmin(midiCapacity, midiMessages.data.size());
     uint64 dropped = 0;
@@ -423,12 +425,12 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
         globalControls.capture(segment);
         segmentMidi.clear();
         dropped += lightHostModern::copyBoundedMidi(segmentMidi, midiMessages, offset, count, -offset, midiCapacity);
-        if (snapshot && snapshot->graphMode)
+        if (snapshot->graphMode)
         {
             if (snapshot->routing) snapshot->routing->process(segment, preparedInputChannels, preparedOutputChannels, processFailureCount);
             else segment.clear();
         }
-        else if (snapshot) for (auto& slot : snapshot->slots)
+        else for (auto& slot : snapshot->slots)
         {
             if (!slot || !slot->processor || !slot->prepared) continue;
             slot->captureDry(segment);
