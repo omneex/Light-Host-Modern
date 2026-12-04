@@ -256,7 +256,7 @@ static void verifyStartupRouting()
             {
                 RealtimeHostProcessor::ScopedSuspension pause(*host);
                 chain->graph.edges.back().to = "missing-output";
-                host->refreshLatencies();
+                host->refreshLatencies(true);
             }
             require(chain->routing == nullptr && chain->routingError.isNotEmpty(),
                     "Invalidated Chain graph was not cleared on refresh");
