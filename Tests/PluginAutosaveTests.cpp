@@ -227,6 +227,7 @@ void verifyDeferredAutosave()
     auto& settings = *isolatedProperties.getUserSettings();
     settings.setValue("audioSelectionSuspended", true);
 
+    constexpr int latestGain = 4;
     PlaybackProbe probe;
     {
         AudioEngine engine(false, true);
@@ -263,9 +264,19 @@ void verifyDeferredAutosave()
             require(engine.getChainVersion() == playbackRevision, "Deferral changed the chain revision");
         }
 
+        auto* const attachedDevice = manager.getCurrentAudioDevice();
+        require(attachedDevice != nullptr, "The synthetic device was detached before stopping it");
+        attachedDevice->stop();
+        plugin.editGain(latestGain);
+        dispatchUntil(1800ms, [] { return false; });
+        require(manager.getCurrentAudioDevice() == attachedDevice && attachedDevice->isOpen() && !attachedDevice->isPlaying(),
+            "The synthetic device did not stay attached and stopped through the autosave deadline");
+        require(plugin.captures == initialCaptures, "Automatic state capture ran during a transient device stop");
+        require(engine.getSessionSaveStatus().requestedRevision == initialRevision, "A transient device stop queued a disk save");
+
         manager.closeAudioDevice();
         require(dispatchUntil(5s, [&] { return engine.getSessionSaveStatus().savedRevision > initialRevision; }),
-            "Deferred plugin state was not written after playback stopped");
+            "Deferred plugin state was not written after the device closed");
         require(plugin.captures == initialCaptures + 1, "Deferred edits did not coalesce into one capture");
 
         // Read the primary before an explicit flush or destruction can capture the edit.
@@ -279,13 +290,13 @@ void verifyDeferredAutosave()
             && state.getSize() == sizeof(int), "Could not decode the autosaved plugin state");
         int saved = 0;
         std::memcpy(&saved, state.getData(), sizeof(saved));
-        require(saved == 3, "The autosave did not preserve the latest edit");
+        require(saved == latestGain, "The autosave did not preserve the edit made during the transient stop");
     }
 
     AudioEngine reloaded(false, true);
     auto& format = installFormat(reloaded);
     reloaded.loadActivePlugins();
-    require(format.instance && format.instance->getGain() == 3, "The latest edit did not survive session reload");
+    require(format.instance && format.instance->getGain() == latestGain, "The latest edit did not survive session reload");
 }
 }
 
@@ -298,6 +309,6 @@ int main()
 {
     ScopedJuceInitialiser_GUI juce;
     scenarios::Runner tests;
-    tests.run("slow automatic plugin capture stays pending through playback and saves the latest edit after stop", verifyDeferredAutosave);
+    tests.run("slow automatic plugin capture stays pending while the device is attached and saves the latest edit after close", verifyDeferredAutosave);
     return tests.result();
 }
