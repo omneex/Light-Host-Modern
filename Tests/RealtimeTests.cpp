@@ -1,5 +1,6 @@
 #include "RealtimeHostProcessor.h"
 #include "RoutingRuntime.h"
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -167,12 +168,123 @@ static void verifyBusQueryLatency()
     }
 }
 
+class RestoringGainPlugin final : public GainPlugin
+{
+public:
+    explicit RestoringGainPlugin(std::function<void()> callback)
+        : GainPlugin(2), duringRestore(std::move(callback)) {}
+
+    void setStateInformation(const void* data, int size) override
+    {
+        require(size == sizeof(uint8), "Unexpected gain state size");
+        duringRestore();
+        gain = *static_cast<const uint8*>(data);
+    }
+    void processBlock(AudioBuffer<float>& audio, MidiBuffer&) override { audio.applyGain(gain); }
+
+private:
+    std::function<void()> duringRestore;
+    float gain = 1.0f;
+};
+
+static void verifyStartupRouting()
+{
+    enum class Route { disconnected, connected, rejected };
+    for (const auto route : {Route::disconnected, Route::connected, Route::rejected})
+    {
+        auto host = std::make_unique<RealtimeHostProcessor>();
+        host->setPlayConfigDetails(2, 2, 48000, 64);
+        host->prepareToPlay(48000, 64);
+        AudioBuffer<float> audio(2, 64);
+        MidiBuffer midi;
+        const auto processInput = [&] {
+            for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+                FloatVectorOperations::fill(audio.getWritePointer(channel), 0.25f, audio.getNumSamples());
+            host->processBlock(audio, midi);
+        };
+        const auto requireSilence = [&](const char* message) {
+            for (int block = 0; block < 8; ++block) {
+                processInput();
+                require(audio.getMagnitude(0, audio.getNumSamples()) == 0.0f, message);
+            }
+        };
+        auto plugin = std::make_unique<RestoringGainPlugin>([&] {
+            // Deliver device callbacks before the simulated restore returns, without a timing race.
+            requireSilence("Startup passed input while restoring plugin state");
+        });
+        const uint8 savedGain = 3;
+        plugin->setStateInformation(&savedGain, sizeof(savedGain));
+
+        auto chain = std::make_shared<ChainSnapshot>();
+        chain->graphMode = true;
+        chain->graph = lightHostModern::RoutingGraph::empty(2, 2);
+        auto slot = std::make_shared<PluginSlot>(PluginDescription{}, std::move(plugin));
+        slot->instanceId = "gain";
+        chain->slots.push_back(slot);
+        lightHostModern::RouteNode node;
+        node.id = slot->instanceId;
+        chain->graph.nodes.push_back(node);
+        chain->graph.edges.push_back({"in", "audio-in", "gain", 0, 0, 2, 2});
+        if (route != Route::disconnected)
+            chain->graph.edges.push_back({"out", "gain", "audio-out", 0, 0, 2, 2});
+
+        if (route == Route::rejected) {
+            auto invalid = std::make_shared<ChainSnapshot>(*chain);
+            invalid->graph.edges.back().to = "missing-output";
+            host->setGlobalBypassed(true);
+            host->publishSnapshot(invalid);
+            require(invalid->routingError.isNotEmpty(), "Invalid startup graph was accepted");
+            requireSilence("Global bypass passed input after startup routing failed");
+            host->setGlobalBypassed(false);
+        }
+        host->publishSnapshot(chain);
+        require(chain->routing != nullptr, "Valid startup graph failed to compile");
+        if (route == Route::disconnected) {
+            requireSilence("Disconnected Chain passed input after restore");
+            continue;
+        }
+        for (int block = 0; block < 8; ++block) processInput(); // Allow the resume fade to settle.
+        for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+            for (int sample = 0; sample < audio.getNumSamples(); ++sample)
+                require(audio.getSample(channel, sample) == 0.25f * savedGain,
+                        "Connected Chain did not output the restored gain");
+        if (route == Route::connected) {
+            // If an audible Chain loses its compiled routing, input metering must stay active
+            // while output meters advance with silence instead of freezing at the last output level.
+            require(host->getOutputMeters().aggregate.peak > 0.5f && host->getMeterPeaks().second > 0.5f,
+                    "Connected Chain did not populate output meters before routing loss");
+            {
+                RealtimeHostProcessor::ScopedSuspension pause(*host);
+                chain->graph.edges.back().to = "missing-output";
+                host->refreshLatencies();
+            }
+            require(chain->routing == nullptr && chain->routingError.isNotEmpty(),
+                    "Invalidated Chain graph was not cleared on refresh");
+            for (int block = 0; block < 64; ++block) {
+                for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+                    FloatVectorOperations::fill(audio.getWritePointer(channel), 0.5f, audio.getNumSamples());
+                host->processBlock(audio, midi);
+                require(audio.getMagnitude(0, audio.getNumSamples()) == 0.0f,
+                        "Chain passed audio after losing compiled routing");
+            }
+            require(std::abs(host->getInputMeters().aggregate.peak - 0.5f) < 0.0001f
+                        && std::abs(host->getMeterPeaks().first - 0.5f) < 0.0001f,
+                    "Input meter froze when compiled routing was lost");
+            require(host->getOutputMeters().aggregate.peak == 0.0f
+                        && host->getMeterPeaks().second == 0.0f
+                        && host->getStats().outputLevel == 0.0f,
+                    "Output meter froze instead of advancing with silence when compiled routing was lost");
+        }
+    }
+}
+
 int main()
 {
     try
     {
         ScopedJuceInitialiser_GUI juce;
         require(installRealtimeAllocationAudit(), "Release CRT allocation interception was not installed");
+        verifyStartupRouting();
         verifyBusQueryLatency();
         // Malicious latency and invalid samples must never reach buffers or the device.
         for (int latency : {-1, std::numeric_limits<int>::max(), 480001}) {
@@ -260,6 +372,7 @@ int main()
             output->setPlayConfigDetails(4, outputs, rate, 64);
             output->configureOutputChannels(physical);
             output->prepareToPlay(rate, 64);
+            output->publishSnapshot(std::make_shared<ChainSnapshot>());
             AudioBuffer<float> audio(4, 513); MidiBuffer events;
             output->prepareMidiBuffer(events);
             const auto process = [&] {

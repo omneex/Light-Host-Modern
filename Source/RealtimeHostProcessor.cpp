@@ -391,8 +391,16 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     lastInputLevel.store(collect ? inputMeters.process(buffer.getArrayOfReadPointers(), channels, buffer.getNumSamples())
                                 : buffer.getMagnitude(0, buffer.getNumSamples()), std::memory_order_relaxed);
     inputPresentation.process(lastInputLevel.load(std::memory_order_relaxed), buffer.getNumSamples(), currentSampleRate);
-    if (collect) inputMidiEvents.fetch_add(static_cast<uint64>(midiMessages.getNumEvents()), std::memory_order_relaxed);
+    // Keep the dry bypass path silent too, until the saved routing is ready.
     auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
+    if (!snapshot || (snapshot->graphMode && !snapshot->routing))
+    {
+        buffer.clear();
+        lastOutputLevel.store(collect ? outputMeters.process(nullptr, 0, buffer.getNumSamples()) : 0.0f, std::memory_order_relaxed);
+        outputPresentation.process(0.0f, buffer.getNumSamples(), currentSampleRate);
+        return;
+    }
+    if (collect) inputMidiEvents.fetch_add(static_cast<uint64>(midiMessages.getNumEvents()), std::memory_order_relaxed);
     if (resumeFade.exchange(false)) resumeGain = 0.0f;
     const int destinationCapacity = &midiMessages == preparedMidiDestination ? midiCapacity : jmin(midiCapacity, midiMessages.data.size());
     uint64 dropped = 0;
@@ -423,12 +431,9 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
         globalControls.capture(segment);
         segmentMidi.clear();
         dropped += lightHostModern::copyBoundedMidi(segmentMidi, midiMessages, offset, count, -offset, midiCapacity);
-        if (snapshot && snapshot->graphMode)
-        {
-            if (snapshot->routing) snapshot->routing->process(segment, preparedInputChannels, preparedOutputChannels, processFailureCount);
-            else segment.clear();
-        }
-        else if (snapshot) for (auto& slot : snapshot->slots)
+        if (snapshot->graphMode)
+            snapshot->routing->process(segment, preparedInputChannels, preparedOutputChannels, processFailureCount);
+        else for (auto& slot : snapshot->slots)
         {
             if (!slot || !slot->processor || !slot->prepared) continue;
             slot->captureDry(segment);
