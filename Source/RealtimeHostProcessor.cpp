@@ -384,9 +384,6 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     callbacksInFlight.fetch_add(1);
     struct Exit { std::atomic<unsigned>& count; ~Exit() { count.fetch_sub(1); } } exit { callbacksInFlight };
     if (processingSuspended.load()) { buffer.clear(); return; }
-    // Keep the dry bypass path silent too, until the saved routing is ready.
-    auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
-    if (!snapshot || (snapshot->graphMode && !snapshot->routing)) { buffer.clear(); return; }
     const int channels = buffer.getNumChannels();
     if (channels > preparedHostChannels || channels == 0) { buffer.clear(); return; }
     lightHostModern::audioLimits::sanitize(buffer);
@@ -394,6 +391,15 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     lastInputLevel.store(collect ? inputMeters.process(buffer.getArrayOfReadPointers(), channels, buffer.getNumSamples())
                                 : buffer.getMagnitude(0, buffer.getNumSamples()), std::memory_order_relaxed);
     inputPresentation.process(lastInputLevel.load(std::memory_order_relaxed), buffer.getNumSamples(), currentSampleRate);
+    // Keep the dry bypass path silent too, until the saved routing is ready.
+    auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
+    if (!snapshot || (snapshot->graphMode && !snapshot->routing))
+    {
+        buffer.clear();
+        lastOutputLevel.store(collect ? outputMeters.process(nullptr, 0, buffer.getNumSamples()) : 0.0f, std::memory_order_relaxed);
+        outputPresentation.process(0.0f, buffer.getNumSamples(), currentSampleRate);
+        return;
+    }
     if (collect) inputMidiEvents.fetch_add(static_cast<uint64>(midiMessages.getNumEvents()), std::memory_order_relaxed);
     if (resumeFade.exchange(false)) resumeGain = 0.0f;
     const int destinationCapacity = &midiMessages == preparedMidiDestination ? midiCapacity : jmin(midiCapacity, midiMessages.data.size());

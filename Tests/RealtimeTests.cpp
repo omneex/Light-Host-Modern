@@ -248,6 +248,33 @@ static void verifyStartupRouting()
             for (int sample = 0; sample < audio.getNumSamples(); ++sample)
                 require(audio.getSample(channel, sample) == 0.25f * savedGain,
                         "Connected Chain did not output the restored gain");
+        if (route == Route::connected) {
+            // If an audible Chain loses its compiled routing, input metering must stay active
+            // while output meters advance with silence instead of freezing at the last output level.
+            require(host->getOutputMeters().aggregate.peak > 0.5f && host->getMeterPeaks().second > 0.5f,
+                    "Connected Chain did not populate output meters before routing loss");
+            {
+                RealtimeHostProcessor::ScopedSuspension pause(*host);
+                chain->graph.edges.back().to = "missing-output";
+                host->refreshLatencies();
+            }
+            require(chain->routing == nullptr && chain->routingError.isNotEmpty(),
+                    "Invalidated Chain graph was not cleared on refresh");
+            for (int block = 0; block < 64; ++block) {
+                for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+                    FloatVectorOperations::fill(audio.getWritePointer(channel), 0.5f, audio.getNumSamples());
+                host->processBlock(audio, midi);
+                require(audio.getMagnitude(0, audio.getNumSamples()) == 0.0f,
+                        "Chain passed audio after losing compiled routing");
+            }
+            require(std::abs(host->getInputMeters().aggregate.peak - 0.5f) < 0.0001f
+                        && std::abs(host->getMeterPeaks().first - 0.5f) < 0.0001f,
+                    "Input meter froze when compiled routing was lost");
+            require(host->getOutputMeters().aggregate.peak == 0.0f
+                        && host->getMeterPeaks().second == 0.0f
+                        && host->getStats().outputLevel == 0.0f,
+                    "Output meter froze instead of advancing with silence when compiled routing was lost");
+        }
     }
 }
 
