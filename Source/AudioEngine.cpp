@@ -884,6 +884,13 @@ void AudioEngine::deletePluginStates()
 
 void AudioEngine::savePluginStates(bool captureAll)
 {
+    capturePluginStates(captureAll ? StateCaptureMode::all : StateCaptureMode::pending);
+}
+
+void AudioEngine::capturePluginStates(StateCaptureMode mode)
+{
+    const bool captureAll = mode == StateCaptureMode::all;
+    const bool deferredOnly = mode == StateCaptureMode::deferredInProcess;
     if (!instances.writable || sessionLoadSuppressed) return;
     if (!captureAll && isolatedCaptureBarrier) return;
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
@@ -892,7 +899,9 @@ void AudioEngine::savePluginStates(bool captureAll)
     const auto generation = operatingGeneration;
     bool captured = false;
     bool newerStatePending = false;
-    stateCaptureFailures.clear();
+    bool deferred = false;
+    bool attempted = captureAll;
+    if (captureAll) stateCaptureFailures.clear();
     for (const auto& slot : snapshot->slots)
     {
         if (!slot || !slot->processor) continue;
@@ -900,6 +909,16 @@ void AudioEngine::savePluginStates(bool captureAll)
         const int index = instances.indexOf(id);
         if (index < 0 || (!captureAll && pendingStateCaptures.count(id) == 0)) continue;
         const auto& record = instances.records[static_cast<size_t>(index)];
+        if (deferredOnly && record.isolated) continue;
+        // An attached backend can resume callbacks after a transient stop.
+        // Wait until it has been removed before suspending audio for autosave.
+        if (!captureAll && !record.isolated && deviceManager.getCurrentAudioDevice() != nullptr) {
+            deferred = true;
+            continue;
+        }
+        if (deferredOnly) stateCaptureFailures.removeString(id);
+        else if (!attempted) stateCaptureFailures.clear();
+        attempted = true;
         if (record.isolated) {
             const auto found = isolatedPlugins.find(id);
             if (found == isolatedPlugins.end()) { stateCaptureFailures.add(id); continue; }
@@ -975,9 +994,11 @@ void AudioEngine::savePluginStates(bool captureAll)
     // the notification for B. Keep that revision scheduled after removing A's ticket.
     // Failed/oversized captures remain pending for an edit or explicit retry;
     // repeating those every second would unnecessarily suspend their audio.
-    stateCaptureDue = isolatedCaptures.empty() && !newerStatePending ? 0
-        : Time::getMillisecondCounterHiRes() + (isolatedCaptures.empty() ? 1000 : 250);
-    ++chainVersion;
+    const bool pollIsolatedCaptures = !deferredOnly && !isolatedCaptures.empty();
+    stateCaptureDue = !pollIsolatedCaptures && !newerStatePending ? 0
+        : Time::getMillisecondCounterHiRes() + (pollIsolatedCaptures ? 250 : 1000);
+    inProcessCaptureDeferred = deferred;
+    if (attempted) ++chainVersion;
     if (captured) { if (isDiagnosticsEnabled()) ++pluginStateSaveCount; saveActivePluginList(); }
 }
 
@@ -1300,7 +1321,11 @@ void AudioEngine::timerCallback(int timerId)
                 if (slot && slot->stateDirty.exchange(false, std::memory_order_relaxed)) {
                     pendingStateCaptures.insert(slot->instanceId); stateCaptureDue = now + 1000.0;
                 }
-        if (stateCaptureDue > 0 && now >= stateCaptureDue) savePluginStates(false);
+        const bool captureDue = stateCaptureDue > 0 && now >= stateCaptureDue;
+        const bool deferredCaptureReady = stateCaptureDue == 0 && inProcessCaptureDeferred
+            && deviceManager.getCurrentAudioDevice() == nullptr;
+        if (captureDue) capturePluginStates(StateCaptureMode::pending);
+        else if (deferredCaptureReady) capturePluginStates(StateCaptureMode::deferredInProcess);
         deviceController.tick();
         startTimer(audioWatchdogTimerId, 250);
         return;

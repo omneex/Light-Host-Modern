@@ -165,6 +165,7 @@ void AudioEngine::applyProfile(const lightHostModern::OperatingProfile& profile)
     hostProcessor.publishSnapshot(nullptr);
     isolatedPlugins.clear(); isolatedCaptures.clear();
     ++operatingGeneration; pendingStateCaptures.clear(); stateCaptureDue = 0;
+    inProcessCaptureDeferred = false;
     instances = profile.session;
     if (profile.includeAudio)
     {

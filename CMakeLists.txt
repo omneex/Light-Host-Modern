@@ -307,6 +307,11 @@ if(BUILD_TESTING)
     target_include_directories(LightHostModernRealtimeTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     add_test(NAME realtime-channels-segments-and-bypass COMMAND LightHostModernRealtimeTests)
     set_tests_properties(realtime-channels-segments-and-bypass PROPERTIES TIMEOUT 30)
+    add_executable(LightHostModernPluginAutosaveTests Tests/PluginAutosaveTests.cpp)
+    target_link_libraries(LightHostModernPluginAutosaveTests PRIVATE LightHostModernCore)
+    target_include_directories(LightHostModernPluginAutosaveTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    add_test(NAME plugin-autosave-during-playback COMMAND LightHostModernPluginAutosaveTests)
+    set_tests_properties(plugin-autosave-during-playback PROPERTIES TIMEOUT 30)
     # Opt-in real modules run in their own process under the Python deadline.
     # CTest remains self-contained and never downloads third-party binaries.
     add_executable(LightHostModernRealPluginTests EXCLUDE_FROM_ALL Tests/RealPluginTests.cpp Source/RealtimeAllocationAudit.cpp)
