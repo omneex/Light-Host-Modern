@@ -376,6 +376,18 @@ void RealtimeHostProcessor::releaseResources()
 
 void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages)
 {
+    processBlock(buffer, midiMessages, nullptr);
+}
+
+void RealtimeHostProcessor::processDeviceBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages,
+    const PhysicalAudioChannels& channels)
+{
+    processBlock(buffer, midiMessages, &channels);
+}
+
+void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages,
+    const PhysicalAudioChannels* deviceChannels)
+{
     lightHostModern::realtimeAudit::Scope audit(lightHostModern::realtimeAudit::Origin::host);
     ScopedNoDenormals noDenormals;
     // The second check closes the race with a controller suspending between the
@@ -391,9 +403,10 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     lastInputLevel.store(collect ? inputMeters.process(buffer.getArrayOfReadPointers(), channels, buffer.getNumSamples())
                                 : buffer.getMagnitude(0, buffer.getNumSamples()), std::memory_order_relaxed);
     inputPresentation.process(lastInputLevel.load(std::memory_order_relaxed), buffer.getNumSamples(), currentSampleRate);
-    // Keep the dry bypass path silent too, until the saved routing is ready.
+    // Validate the same snapshot used below, including before taking the dry bypass path.
     auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
-    if (!snapshot || (snapshot->graphMode && !snapshot->routing))
+    if (!snapshot || (snapshot->graphMode && (!snapshot->routing
+        || (deviceChannels && !(snapshot->physicalChannels == *deviceChannels)))))
     {
         buffer.clear();
         lastOutputLevel.store(collect ? outputMeters.process(nullptr, 0, buffer.getNumSamples()) : 0.0f, std::memory_order_relaxed);

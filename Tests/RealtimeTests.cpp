@@ -1,4 +1,5 @@
 #include "RealtimeHostProcessor.h"
+#include "HostAudioPlayer.h"
 #include "RoutingRuntime.h"
 #include <functional>
 #include <iostream>
@@ -278,12 +279,109 @@ static void verifyStartupRouting()
     }
 }
 
+class MaskDevice final : public AudioIODevice
+{
+public:
+    MaskDevice() : AudioIODevice("Signal", "MaskTest") {}
+    StringArray getInputChannelNames() override { return {"Input 1", "Input 2"}; }
+    StringArray getOutputChannelNames() override { return {"Output 1", "Output 2"}; }
+    Array<double> getAvailableSampleRates() override { return {48000.0}; }
+    Array<int> getAvailableBufferSizes() override { return {64}; }
+    int getDefaultBufferSize() override { return 64; }
+    int getCurrentBufferSizeSamples() override { return 64; }
+    double getCurrentSampleRate() override { return 48000.0; }
+    int getCurrentBitDepth() override { return 32; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return 0; }
+    BigInteger getActiveInputChannels() const override { return BigInteger(1 << input); }
+    BigInteger getActiveOutputChannels() const override { return BigInteger(1 << output); }
+    bool isOpen() override { return true; }
+    bool isPlaying() override { return callback != nullptr; }
+    String getLastError() override { return {}; }
+    String open(const BigInteger&, const BigInteger&, double, int) override { return {}; }
+    void close() override { stop(); }
+    void start(AudioIODeviceCallback* receiver) override
+    {
+        callback = receiver;
+        callback->audioDeviceAboutToStart(this);
+    }
+    void stop() override
+    {
+        if (auto* receiver = std::exchange(callback, nullptr))
+            receiver->audioDeviceStopped();
+    }
+    std::array<float, 64> render(float signal)
+    {
+        std::array<float, 64> in, out;
+        in.fill(signal);
+        out.fill(-1.0f);
+        const float* inputs[] = {in.data()};
+        float* outputs[] = {out.data()};
+        callback->audioDeviceIOCallbackWithContext(inputs, 1, outputs, 1, static_cast<int>(in.size()), {});
+        return out;
+    }
+
+    int input = 0, output = 0;
+
+private:
+    AudioIODeviceCallback* callback = nullptr;
+};
+
+static void verifyDeviceChannelMaskChange(bool changeInput, bool bypass)
+{
+    auto host = std::make_unique<RealtimeHostProcessor>();
+    HostAudioPlayer player;
+    MaskDevice device;
+    player.setProcessor(host.get());
+    device.start(&player);
+    host->setGlobalBypassed(bypass);
+    const auto publish = [&](bool valid) {
+        auto snapshot = std::make_shared<ChainSnapshot>();
+        snapshot->inputChannels = snapshot->outputChannels = 1;
+        snapshot->graphMode = true;
+        snapshot->physicalChannels = {{device.input}, {device.output}};
+        snapshot->graph = lightHostModern::RoutingGraph::empty(2, 2);
+        snapshot->graph.edges = {{"wire", "audio-in", valid ? "audio-out" : "missing", device.input, device.output, 1, 1}};
+        host->publishSnapshot(snapshot);
+        require((snapshot->routing != nullptr) == valid, "Unexpected mask test graph compile result");
+    };
+    const auto expectSignal = [&](float signal, const char* message) {
+        const auto out = device.render(0.25f);
+        require(std::all_of(out.begin(), out.end(), [=](float sample) { return sample == signal; }), message);
+    };
+    const auto settle = [&] {
+        for (int block = 0; block < 12; ++block)
+            device.render(0.25f);
+    };
+
+    publish(true);
+    settle();
+    expectSignal(0.25f, "Original channel map did not pass signal");
+    device.stop();
+    if (changeInput) device.input = 1;
+    else device.output = 1;
+    device.start(&player);
+
+    for (int block = 0; block < 12; ++block)
+        expectSignal(0.0f, changeInput ? "Old graph passed signal after changing the active input"
+                                      : "Old graph passed signal after changing the active output");
+    publish(false);
+    expectSignal(0.0f, "Rejected channel map passed signal");
+    publish(true);
+    settle();
+    expectSignal(0.25f, "Replacement channel map did not pass signal");
+    device.stop();
+}
+
 int main()
 {
     try
     {
         ScopedJuceInitialiser_GUI juce;
         require(installRealtimeAllocationAudit(), "Release CRT allocation interception was not installed");
+        for (const bool bypass : {false, true})
+            for (const bool changeInput : {true, false})
+                verifyDeviceChannelMaskChange(changeInput, bypass);
         verifyStartupRouting();
         verifyBusQueryLatency();
         // Malicious latency and invalid samples must never reach buffers or the device.

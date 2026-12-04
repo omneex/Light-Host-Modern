@@ -123,8 +123,7 @@ void AudioEngine::synchronizeGraph(ChainSnapshot& snapshot)
         const auto inputs = device->getInputChannelNames(), outputs = device->getOutputChannelNames();
         in->outputs = jmax(in->outputs, jmin(256, inputs.size())); out->inputs = jmax(out->inputs, jmin(256, outputs.size()));
         in->outputNames = inputs; out->inputNames = outputs;
-        for (int c = 0; c < inputs.size(); ++c) if (device->getActiveInputChannels()[c]) snapshot.physicalInputs.push_back(c);
-        for (int c = 0; c < outputs.size(); ++c) if (device->getActiveOutputChannels()[c]) snapshot.physicalOutputs.push_back(c);
+        snapshot.physicalChannels = PhysicalAudioChannels::fromMasks(device->getActiveInputChannels(), device->getActiveOutputChannels());
     }
     snapshot.graph = graph;
 }

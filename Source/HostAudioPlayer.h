@@ -14,18 +14,23 @@ public:
 
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override
     {
+        channels = 0;
         if (!processor || !device) return;
-        const int inputs = device->getActiveInputChannels().countNumberOfSetBits();
-        const int outputs = device->getActiveOutputChannels().countNumberOfSetBits();
-        channels = juce::jmax(inputs, outputs);
+        const auto inputMask = device->getActiveInputChannels();
+        const auto outputMask = device->getActiveOutputChannels();
+        const int inputs = inputMask.countNumberOfSetBits();
+        const int outputs = outputMask.countNumberOfSetBits();
+        const int activeChannels = juce::jmax(inputs, outputs);
+        if (activeChannels < 1 || activeChannels > RealtimeHostProcessor::maxScratchChannels) return;
+        physicalChannels = PhysicalAudioChannels::fromMasks(inputMask, outputMask);
         blockSize = juce::jmax(1, device->getCurrentBufferSizeSamples());
-        if (channels < 1 || channels > RealtimeHostProcessor::maxScratchChannels) { channels = 0; return; }
-        storage.setSize(channels, blockSize);
-        view.setDataToReferTo(storage.getArrayOfWritePointers(), channels, blockSize);
+        storage.setSize(activeChannels, blockSize);
+        view.setDataToReferTo(storage.getArrayOfWritePointers(), activeChannels, blockSize);
         processor->setPlayConfigDetails(inputs, outputs, device->getCurrentSampleRate(), blockSize);
-        processor->configureOutputChannels(device->getActiveOutputChannels());
+        processor->configureOutputChannels(outputMask);
         processor->prepareToPlay(device->getCurrentSampleRate(), blockSize);
         processor->prepareMidiBuffer(midi);
+        channels = activeChannels;
     }
 
     void audioDeviceStopped() override
@@ -49,7 +54,8 @@ public:
                 : measurement(value), active(value.enabled()), started(active ? static_cast<uint64>(juce::Time::getHighResolutionTicks()) : 0), samples(static_cast<unsigned>(juce::jmax(0, count))) {}
             ~TimedCallback() { if (active) measurement.record(started, static_cast<uint64>(juce::Time::getHighResolutionTicks()), samples); }
         } timed(measurement, samples);
-        if (!processor || channels == 0 || inputChannels > channels || outputChannels > channels)
+        if (!processor || channels == 0 || inputChannels != static_cast<int>(physicalChannels.inputs.size())
+            || outputChannels != static_cast<int>(physicalChannels.outputs.size()))
         {
             for (int channel = 0; channel < outputChannels; ++channel)
                 if (output[channel]) juce::FloatVectorOperations::clear(output[channel], samples);
@@ -65,7 +71,7 @@ public:
             }
             view.setDataToReferTo(storage.getArrayOfWritePointers(), channels, count);
             midi.clear();
-            processor->processBlock(view, midi);
+            processor->processDeviceBlock(view, midi, physicalChannels);
             for (int channel = 0; channel < outputChannels; ++channel)
                 if (output[channel]) juce::FloatVectorOperations::copy(output[channel] + offset, storage.getReadPointer(channel), count);
         }
@@ -74,6 +80,7 @@ public:
 private:
     RealtimeHostProcessor* processor = nullptr;
     int channels = 0, blockSize = 1;
+    PhysicalAudioChannels physicalChannels;
     juce::AudioBuffer<float> storage, view;
     juce::MidiBuffer midi;
     lightHostModern::CallbackMeasurement measurement;

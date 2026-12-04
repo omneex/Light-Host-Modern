@@ -40,7 +40,7 @@ struct RoutingRuntime
     {
         auto plan = std::make_shared<RoutingRuntime>();
         plan->gainStep = static_cast<float>(1.0 / jmax(1.0, snapshot.sampleRate * 0.005));
-        plan->physicalInputs = snapshot.physicalInputs; plan->physicalOutputs = snapshot.physicalOutputs;
+        plan->physicalInputs = snapshot.physicalChannels.inputs; plan->physicalOutputs = snapshot.physicalChannels.outputs;
         auto& graph = snapshot.graph;
         const auto error = graph.validate();
         if (error.isNotEmpty()) throw std::invalid_argument(error.toStdString());
