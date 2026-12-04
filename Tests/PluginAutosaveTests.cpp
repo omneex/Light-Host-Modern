@@ -1,0 +1,303 @@
+#include "AudioEngine.h"
+#include "ScenarioRunner.h"
+#include <Windows.h>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+using namespace std::chrono_literals;
+using scenarios::require;
+
+namespace
+{
+ApplicationProperties* properties = nullptr;
+
+PluginDescription fixtureDescription()
+{
+    PluginDescription description;
+    description.name = "Slow state fixture";
+    description.pluginFormatName = "AutosaveTest";
+    description.fileOrIdentifier = "slow-state";
+    description.uniqueId = 1;
+    description.numInputChannels = description.numOutputChannels = 1;
+    return description;
+}
+
+class SlowStatePlugin final : public AudioPluginInstance
+{
+public:
+    SlowStatePlugin() : AudioPluginInstance(BusesProperties().withInput("In", AudioChannelSet::mono(), true)
+        .withOutput("Out", AudioChannelSet::mono(), true)) {}
+
+    const String getName() const override { return fixtureDescription().name; }
+    void fillInPluginDescription(PluginDescription& description) const override { description = fixtureDescription(); }
+    void prepareToPlay(double, int) override {}
+    void releaseResources() override {}
+    void processBlock(AudioBuffer<float>& audio, MidiBuffer&) override { audio.applyGain(static_cast<float>(getGain())); }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const String&) override {}
+    bool hasEditor() const override { return false; }
+    AudioProcessorEditor* createEditor() override { return nullptr; }
+
+    void getStateInformation(MemoryBlock& state) override
+    {
+        ++captures;
+        const int value = getGain();
+        std::this_thread::sleep_for(200ms);
+        state.replaceAll(&value, sizeof(value));
+    }
+
+    void setStateInformation(const void* data, int bytes) override
+    {
+        if (bytes != static_cast<int>(sizeof(int))) return;
+        int value = 0;
+        std::memcpy(&value, data, sizeof(value));
+        gain = value;
+    }
+
+    void editGain(int value)
+    {
+        gain = value;
+        updateHostDisplay(AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+
+    int getGain() const { return gain.load(); }
+    int captures = 0;
+
+private:
+    std::atomic<int> gain{1};
+};
+
+class TestFormat final : public AudioPluginFormat
+{
+public:
+    String getName() const override { return fixtureDescription().pluginFormatName; }
+    void findAllTypesForFile(OwnedArray<PluginDescription>&, const String&) override {}
+    bool fileMightContainThisPluginType(const String& path) override { return path == fixtureDescription().fileOrIdentifier; }
+    String getNameOfPluginFromIdentifier(const String&) override { return fixtureDescription().name; }
+    bool pluginNeedsRescanning(const PluginDescription&) override { return false; }
+    bool doesPluginStillExist(const PluginDescription&) override { return true; }
+    bool canScanForPlugins() const override { return false; }
+    bool isTrivialToScan() const override { return true; }
+    StringArray searchPathsForPlugins(const FileSearchPath&, bool, bool) override { return {}; }
+    FileSearchPath getDefaultLocationsToSearch() override { return {}; }
+    bool requiresUnblockedMessageThreadDuringCreation(const PluginDescription&) const override { return false; }
+
+    SlowStatePlugin* instance = nullptr;
+
+private:
+    void createPluginInstance(const PluginDescription&, double, int, PluginCreationCallback callback) override
+    {
+        auto plugin = std::make_unique<SlowStatePlugin>();
+        instance = plugin.get();
+        callback(std::move(plugin), {});
+    }
+};
+
+struct PlaybackProbe
+{
+    std::atomic<bool> monitoring{false};
+    std::atomic<unsigned> audibleBlocks{0}, silentBlocks{0};
+};
+
+class TestDevice final : public AudioIODevice
+{
+public:
+    explicit TestDevice(PlaybackProbe& probeIn) : AudioIODevice("Signal", "AutosaveTest"), probe(probeIn) {}
+    ~TestDevice() override { close(); }
+    StringArray getOutputChannelNames() override { return {"Output"}; }
+    StringArray getInputChannelNames() override { return {"Input"}; }
+    Array<double> getAvailableSampleRates() override { return {48000.0}; }
+    Array<int> getAvailableBufferSizes() override { return {64}; }
+    int getDefaultBufferSize() override { return 64; }
+    int getCurrentBufferSizeSamples() override { return 64; }
+    double getCurrentSampleRate() override { return 48000; }
+    int getCurrentBitDepth() override { return 32; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return 0; }
+    BigInteger getActiveOutputChannels() const override { return BigInteger(1); }
+    BigInteger getActiveInputChannels() const override { return BigInteger(1); }
+    bool isOpen() override { return opened; }
+    bool isPlaying() override { return running.load(); }
+    String getLastError() override { return {}; }
+
+    String open(const BigInteger&, const BigInteger&, double, int) override
+    {
+        opened = true;
+        return {};
+    }
+
+    void close() override
+    {
+        stop();
+        opened = false;
+    }
+
+    void start(AudioIODeviceCallback* receiver) override
+    {
+        callback = receiver;
+        callback->audioDeviceAboutToStart(this);
+        running = true;
+        audio = std::thread([this] {
+            std::array<float, 64> input, output;
+            input.fill(0.25f);
+            const float* inputs[] = {input.data()};
+            float* outputs[] = {output.data()};
+            while (running)
+            {
+                output.fill(0.0f);
+                callback->audioDeviceIOCallbackWithContext(inputs, 1, outputs, 1, static_cast<int>(input.size()), {});
+                if (output.back() > 0.0f) ++probe.audibleBlocks;
+                else if (probe.monitoring) ++probe.silentBlocks;
+                std::this_thread::sleep_for(2ms);
+            }
+        });
+    }
+
+    void stop() override
+    {
+        if (!running.exchange(false)) return;
+        audio.join();
+        callback->audioDeviceStopped();
+    }
+
+private:
+    PlaybackProbe& probe;
+    bool opened = false;
+    std::atomic<bool> running{false};
+    AudioIODeviceCallback* callback = nullptr;
+    std::thread audio;
+};
+
+class TestDeviceType final : public AudioIODeviceType
+{
+public:
+    explicit TestDeviceType(PlaybackProbe& probeIn) : AudioIODeviceType("AutosaveTest"), probe(probeIn) {}
+    void scanForDevices() override {}
+    StringArray getDeviceNames(bool) const override { return {"Signal"}; }
+    int getDefaultDeviceIndex(bool) const override { return 0; }
+    int getIndexOfDevice(AudioIODevice* device, bool) const override { return device ? 0 : -1; }
+    bool hasSeparateInputsAndOutputs() const override { return false; }
+    AudioIODevice* createDevice(const String&, const String&) override { return new TestDevice(probe); }
+
+private:
+    PlaybackProbe& probe;
+};
+
+template <typename Condition>
+bool dispatchUntil(std::chrono::milliseconds timeout, Condition condition)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do
+    {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        if (condition()) return true;
+        std::this_thread::sleep_for(5ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+TestFormat& installFormat(AudioEngine& engine)
+{
+    auto format = std::make_unique<TestFormat>();
+    auto& installed = *format;
+    engine.getFormatManager().addFormat(std::move(format));
+    return installed;
+}
+
+void verifyDeferredAutosave()
+{
+    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-autosave-" + Uuid().toString());
+    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
+    require(directory.createDirectory().wasOk(), "Could not create the isolated test directory");
+    ApplicationProperties isolatedProperties;
+    properties = &isolatedProperties;
+    PropertiesFile::Options options;
+    options.applicationName = "LightHostModern";
+    options.filenameSuffix = ".settings";
+    options.folderName = directory.getFullPathName();
+    isolatedProperties.setStorageParameters(options);
+    auto& settings = *isolatedProperties.getUserSettings();
+    settings.setValue("audioSelectionSuspended", true);
+
+    PlaybackProbe probe;
+    {
+        AudioEngine engine(false, true);
+        auto& format = installFormat(engine);
+        engine.getKnownPluginList().addType(fixtureDescription());
+        require(engine.addKnownPluginByIndex(0) && format.instance, "Could not load the slow in-process fixture");
+        auto& plugin = *format.instance;
+        if (!engine.flushSession())
+            throw std::runtime_error(("Could not save the baseline state: " + engine.getSessionSaveStatus().error).toStdString());
+        const auto initialRevision = engine.getSessionSaveStatus().savedRevision;
+        const int initialCaptures = plugin.captures;
+
+        auto& manager = engine.getDeviceManager();
+        manager.addAudioDeviceType(std::make_unique<TestDeviceType>(probe));
+        manager.setCurrentAudioDeviceType("AutosaveTest", false);
+        auto setup = manager.getAudioDeviceSetup();
+        setup.inputDeviceName = setup.outputDeviceName = "Signal";
+        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+        setup.inputChannels = setup.outputChannels = BigInteger(1);
+        require(manager.setAudioDeviceSetup(setup, false).isEmpty(), "Could not start simulated playback");
+        require(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }), "Playback did not reach the synthetic output");
+        probe.monitoring = true;
+        const auto playbackRevision = engine.getChainVersion();
+
+        for (const int value : {2, 3})
+        {
+            const auto before = probe.audibleBlocks.load();
+            plugin.editGain(value);
+            dispatchUntil(1800ms, [] { return false; });
+            require(probe.audibleBlocks > before, "Callbacks did not continue through the autosave deadline");
+            require(probe.silentBlocks == 0, "Automatic state capture silenced playback");
+            require(plugin.captures == initialCaptures, "Automatic state capture ran while playback was active");
+            require(engine.getSessionSaveStatus().requestedRevision == initialRevision, "Deferral queued a redundant disk save");
+            require(engine.getChainVersion() == playbackRevision, "Deferral changed the chain revision");
+        }
+
+        manager.closeAudioDevice();
+        require(dispatchUntil(5s, [&] { return engine.getSessionSaveStatus().savedRevision > initialRevision; }),
+            "Deferred plugin state was not written after playback stopped");
+        require(plugin.captures == initialCaptures + 1, "Deferred edits did not coalesce into one capture");
+
+        // Read the primary before an explicit flush or destruction can capture the edit.
+        lightHostModern::DiskSessionStorage storage(settings.getFile());
+        const auto primary = storage.read(lightHostModern::SessionStorage::Slot::primary);
+        String error;
+        const auto document = lightHostModern::SessionCodec::decode(primary.bytes, error);
+        require(document && document->instances.records.size() == 1, "Could not decode the autosaved session");
+        MemoryBlock state;
+        require(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state)
+            && state.getSize() == sizeof(int), "Could not decode the autosaved plugin state");
+        int saved = 0;
+        std::memcpy(&saved, state.getData(), sizeof(saved));
+        require(saved == 3, "The autosave did not preserve the latest edit");
+    }
+
+    AudioEngine reloaded(false, true);
+    auto& format = installFormat(reloaded);
+    reloaded.loadActivePlugins();
+    require(format.instance && format.instance->getGain() == 3, "The latest edit did not survive session reload");
+}
+}
+
+ApplicationProperties& getAppProperties() { return *properties; }
+void lightHostModernLog(const String&) {}
+void setLightHostModernCrashContext(const String&) {}
+void clearLightHostModernCrashContext() {}
+
+int main()
+{
+    ScopedJuceInitialiser_GUI juce;
+    scenarios::Runner tests;
+    tests.run("slow automatic plugin capture stays pending through playback and saves the latest edit after stop", verifyDeferredAutosave);
+    return tests.result();
+}

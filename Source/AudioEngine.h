@@ -169,6 +169,8 @@ public:
     bool isChainMode() const { return operatingMode == "chain"; }
 
 private:
+    enum class StateCaptureMode { all, pending, deferredInProcess };
+    void capturePluginStates(StateCaptureMode mode);
     void pollIsolatedPlugins();
     size_t isolatedCaptureBudget(const PluginInstanceId&) const;
     std::map<PluginInstanceId, std::shared_ptr<lightHostModern::IsolatedPluginSession>> isolatedPlugins;
@@ -242,6 +244,7 @@ private:
 	String sessionMigrationId;
 	StringArray stateCaptureFailures;
 	double stateCaptureDue = 0;
+    bool inProcessCaptureDeferred = false;
     std::set<PluginInstanceId> pendingStateCaptures;
     uint64 operatingGeneration = 1;
     const String operatingEpoch = Uuid().toString();
