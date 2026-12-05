@@ -94,6 +94,27 @@ private:
 };
 
 struct RoutingRuntime;
+struct PhysicalAudioChannels
+{
+    std::vector<int> inputs, outputs;
+
+    static PhysicalAudioChannels fromMasks(const BigInteger& inputs, const BigInteger& outputs)
+    {
+        const auto unpack = [](const BigInteger& mask) {
+            std::vector<int> channels;
+            for (int bit = mask.findNextSetBit(0); bit >= 0; bit = mask.findNextSetBit(bit + 1))
+                channels.push_back(bit);
+            return channels;
+        };
+        return {unpack(inputs), unpack(outputs)};
+    }
+
+    bool operator==(const PhysicalAudioChannels& other) const noexcept
+    {
+        return inputs == other.inputs && outputs == other.outputs;
+    }
+};
+
 struct ChainSnapshot
 {
 	double sampleRate = 44100.0;
@@ -107,7 +128,7 @@ struct ChainSnapshot
 	std::vector<std::shared_ptr<PluginSlot>> slots;
     bool graphMode = false;
     lightHostModern::RoutingGraph graph;
-    std::vector<int> physicalInputs, physicalOutputs;
+    PhysicalAudioChannels physicalChannels;
     std::shared_ptr<RoutingRuntime> routing;
     String routingError;
 };
@@ -172,6 +193,7 @@ public:
 		return inputs <= maxScratchChannels && outputs <= maxScratchChannels;
 	}
 	void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages) override;
+    void processDeviceBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages, const PhysicalAudioChannels& channels);
     // Call outside processing for a destination that should receive generated
     // MIDI up to the declared host capacity. Other destinations keep at most
     // their incoming byte count, which is a proven lower bound on their storage.
@@ -195,6 +217,7 @@ public:
 	void setStateInformation(const void*, int) override { }
 
 private:
+    void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages, const PhysicalAudioChannels* deviceChannels);
 	void prepareSnapshot(ChainSnapshot& snapshot);
 	void prepareBuffers();
 	void processSlot(PluginSlot& slot, AudioBuffer<float>& buffer, MidiBuffer& midiMessages);

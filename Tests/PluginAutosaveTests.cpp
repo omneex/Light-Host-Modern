@@ -112,7 +112,7 @@ public:
     explicit TestDevice(PlaybackProbe& probeIn) : AudioIODevice("Signal", "AutosaveTest"), probe(probeIn) {}
     ~TestDevice() override { close(); }
     StringArray getOutputChannelNames() override { return {"Output"}; }
-    StringArray getInputChannelNames() override { return {"Input"}; }
+    StringArray getInputChannelNames() override { return {"Input 1", "Input 2"}; }
     Array<double> getAvailableSampleRates() override { return {48000.0}; }
     Array<int> getAvailableBufferSizes() override { return {64}; }
     int getDefaultBufferSize() override { return 64; }
@@ -122,13 +122,14 @@ public:
     int getOutputLatencyInSamples() override { return 0; }
     int getInputLatencyInSamples() override { return 0; }
     BigInteger getActiveOutputChannels() const override { return BigInteger(1); }
-    BigInteger getActiveInputChannels() const override { return BigInteger(1); }
+    BigInteger getActiveInputChannels() const override { return inputMask; }
     bool isOpen() override { return opened; }
     bool isPlaying() override { return running.load(); }
     String getLastError() override { return {}; }
 
-    String open(const BigInteger&, const BigInteger&, double, int) override
+    String open(const BigInteger& inputs, const BigInteger&, double, int) override
     {
+        inputMask = inputs;
         opened = true;
         return {};
     }
@@ -143,21 +144,7 @@ public:
     {
         callback = receiver;
         callback->audioDeviceAboutToStart(this);
-        running = true;
-        audio = std::thread([this] {
-            std::array<float, 64> input, output;
-            input.fill(0.25f);
-            const float* inputs[] = {input.data()};
-            float* outputs[] = {output.data()};
-            while (running)
-            {
-                output.fill(0.0f);
-                callback->audioDeviceIOCallbackWithContext(inputs, 1, outputs, 1, static_cast<int>(input.size()), {});
-                if (output.back() > 0.0f) ++probe.audibleBlocks;
-                else if (probe.monitoring) ++probe.silentBlocks;
-                std::this_thread::sleep_for(2ms);
-            }
-        });
+        startPlayback();
     }
 
     void stop() override
@@ -167,8 +154,42 @@ public:
         callback->audioDeviceStopped();
     }
 
+    float restartWithInputMask(const BigInteger& inputs)
+    {
+        stop();
+        inputMask = inputs;
+        callback->audioDeviceAboutToStart(this);
+        const auto startupSample = renderSignal();
+        startPlayback();
+        return startupSample;
+    }
+
 private:
+    void startPlayback()
+    {
+        running = true;
+        audio = std::thread([this] {
+            while (running)
+            {
+                if (renderSignal() > 0.0f) ++probe.audibleBlocks;
+                else if (probe.monitoring) ++probe.silentBlocks;
+                std::this_thread::sleep_for(2ms);
+            }
+        });
+    }
+
+    float renderSignal()
+    {
+        std::array<float, 64> input, output {};
+        input.fill(0.25f);
+        const float* inputs[] = {input.data()};
+        float* outputs[] = {output.data()};
+        callback->audioDeviceIOCallbackWithContext(inputs, 1, outputs, 1, static_cast<int>(input.size()), {});
+        return output.back();
+    }
+
     PlaybackProbe& probe;
+    BigInteger inputMask;
     bool opened = false;
     std::atomic<bool> running{false};
     AudioIODeviceCallback* callback = nullptr;
@@ -298,6 +319,63 @@ void verifyDeferredAutosave()
     reloaded.loadActivePlugins();
     require(format.instance && format.instance->getGain() == latestGain, "The latest edit did not survive session reload");
 }
+
+void verifyDriverRestartRemapsChain()
+{
+    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-mask-restart-" + Uuid().toString());
+    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
+    require(directory.createDirectory().wasOk(), "Could not create the isolated restart test directory");
+    ApplicationProperties isolatedProperties;
+    properties = &isolatedProperties;
+    PropertiesFile::Options options;
+    options.applicationName = "LightHostModern";
+    options.filenameSuffix = ".settings";
+    options.folderName = directory.getFullPathName();
+    isolatedProperties.setStorageParameters(options);
+    auto& settings = *isolatedProperties.getUserSettings();
+    settings.setValue("audioSelectionSuspended", true);
+    settings.setValue("operatingMode", "chain");
+
+    PlaybackProbe probe;
+    const auto ownedEngine = std::make_unique<AudioEngine>(false, true);
+    auto& engine = *ownedEngine;
+    require(engine.isChainMode(), "The restart test did not open in Chain mode");
+    auto& manager = engine.getDeviceManager();
+    manager.addAudioDeviceType(std::make_unique<TestDeviceType>(probe));
+    manager.setCurrentAudioDeviceType("AutosaveTest", false);
+    auto setup = manager.getAudioDeviceSetup();
+    setup.inputDeviceName = setup.outputDeviceName = "Signal";
+    setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+    setup.inputChannels = setup.outputChannels = BigInteger(1);
+    require(manager.setAudioDeviceSetup(setup, false).isEmpty(), "Could not start the restart test device");
+    auto* device = dynamic_cast<TestDevice*>(manager.getCurrentAudioDevice());
+    require(device && device->isPlaying(), "The restart test device did not start");
+
+    const auto state = engine.getOperatingState();
+    lightHostModern::RoutingGraph graph;
+    String parseError;
+    require(lightHostModern::RoutingGraph::parse(state["graph"], graph, parseError), "Could not read the restart test graph");
+    graph.edges = {{"stereo-to-mono", "audio-in", "audio-out", 0, 0, 2, 1}};
+    DynamicObject::Ptr request = new DynamicObject();
+    request->setProperty("action", "graph");
+    request->setProperty("profileId", state["activeProfile"]);
+    request->setProperty("generation", state["generation"]);
+    request->setProperty("revision", String(engine.getChainVersion()));
+    request->setProperty("graph", graph.json());
+    const auto error = engine.handleOperatingCommand(var(request.get()));
+    if (error.isNotEmpty())
+        throw std::runtime_error(("Could not connect both physical inputs: " + error).toStdString());
+    require(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }), "Initial physical input did not reach the output");
+
+    const auto beforeRestart = engine.getChainVersion();
+    require(device->restartWithInputMask(BigInteger(2)) == 0.0f, "Driver restart passed signal through the stale input map");
+    require(engine.getChainVersion() == beforeRestart, "Routing republished before dispatching the driver's restart notification");
+    const auto audibleBeforeDispatch = probe.audibleBlocks.load();
+    require(dispatchUntil(2s, [&] {
+        return engine.getChainVersion() > beforeRestart && probe.audibleBlocks >= audibleBeforeDispatch + 8;
+    }), "Driver restart notification did not publish routing for the new physical input");
+    manager.closeAudioDevice();
+}
 }
 
 ApplicationProperties& getAppProperties() { return *properties; }
@@ -310,5 +388,6 @@ int main()
     ScopedJuceInitialiser_GUI juce;
     scenarios::Runner tests;
     tests.run("slow automatic plugin capture stays pending while the device is attached and saves the latest edit after close", verifyDeferredAutosave);
+    tests.run("an unsolicited driver restart republishes Chain routing for a changed input mask", verifyDriverRestartRemapsChain);
     return tests.result();
 }
