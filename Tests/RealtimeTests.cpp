@@ -26,7 +26,7 @@ public:
     int largestBlock = 0;
     std::atomic<bool> hold { false }, entered { false };
     std::atomic<int> preparations { 0 };
-    bool failPreparation = false, invalidOutput = false;
+    bool failPreparation = false, failProcessing = false, invalidOutput = false;
     void fillInPluginDescription(PluginDescription&) const override {}
     const String getName() const override { return "Simulated gain"; }
     void prepareToPlay(double, int) override
@@ -41,6 +41,11 @@ public:
         while (hold.load()) std::this_thread::yield();
         samples += buffer.getNumSamples();
         largestBlock = jmax(largestBlock, buffer.getNumSamples());
+        if (failProcessing)
+        {
+            buffer.applyGain(0, 0, buffer.getNumSamples() / 2, 2.0f);
+            throw std::runtime_error("Simulated processing failure");
+        }
         buffer.applyGain(2.0f);
         if (invalidOutput) buffer.setSample(0, 0, std::numeric_limits<float>::quiet_NaN());
     }
@@ -256,7 +261,7 @@ static void verifyStartupRouting()
             {
                 RealtimeHostProcessor::ScopedSuspension pause(*host);
                 chain->graph.edges.back().to = "missing-output";
-                host->refreshLatencies();
+                host->refreshLatencies(true);
             }
             require(chain->routing == nullptr && chain->routingError.isNotEmpty(),
                     "Invalidated Chain graph was not cleared on refresh");
@@ -278,6 +283,70 @@ static void verifyStartupRouting()
     }
 }
 
+static void verifyChainFaultContainment(bool throws, bool bypass)
+{
+    constexpr int blockSize = 64;
+    auto host = std::make_unique<RealtimeHostProcessor>();
+    host->setPlayConfigDetails(3, 3, 48000, blockSize);
+    host->prepareToPlay(48000, blockSize);
+
+    auto chain = std::make_shared<ChainSnapshot>();
+    auto plugin = std::make_unique<GainPlugin>(2);
+    auto* processor = plugin.get();
+    auto slot = std::make_shared<PluginSlot>(PluginDescription{}, std::move(plugin));
+    slot->instanceId = "fault";
+    chain->slots.push_back(slot);
+    chain->graphMode = true;
+    chain->graph = lightHostModern::RoutingGraph::empty(3, 3);
+    lightHostModern::RouteNode node;
+    node.id = slot->instanceId;
+    node.kind = "plugin";
+    node.inputs = node.outputs = 2;
+    chain->graph.nodes.push_back(node);
+    chain->graph.edges = {
+        {"wet-in", "audio-in", "fault", 0, 0, 2, 2},
+        {"wet-out", "fault", "audio-out", 0, 0, 2, 2},
+        {"parallel", "audio-in", "audio-out", 2, 2, 1, 1}
+    };
+    host->publishSnapshot(chain);
+
+    AudioBuffer<float> audio(3, blockSize);
+    MidiBuffer midi;
+    const auto process = [&] {
+        for (int channel = 0; channel < 3; ++channel)
+            FloatVectorOperations::fill(audio.getWritePointer(channel), 0.125f * (channel + 1), blockSize);
+        host->processBlock(audio, midi);
+    };
+    const auto checkParallelRoute = [&] {
+        for (int sample = 0; sample < blockSize; ++sample)
+            require(audio.getSample(2, sample) == 0.375f, "A plugin fault interrupted an independent Chain route");
+    };
+    for (int block = 0; block < 8; ++block) process(); // Let the host's resume fade settle.
+    checkParallelRoute();
+    require(audio.getSample(0, 0) == 0.25f && audio.getSample(1, 0) == 0.5f, "Chain plugin route did not process before the fault");
+    const auto failures = host->getStats().processFailures;
+    const auto processedSamples = processor->samples;
+    processor->failProcessing = throws;
+    processor->invalidOutput = !throws;
+    slot->bypassed.store(bypass);
+    process();
+    checkParallelRoute();
+    for (int channel = 0; channel < 2; ++channel)
+        for (int sample = 0; sample < blockSize; ++sample)
+            require(audio.getSample(channel, sample) == 0.0f,
+                    throws ? "A throwing Chain plugin leaked output in its faulting block"
+                           : "A Chain plugin producing NaN leaked output in its faulting block");
+    require(slot->processDisabled.load() && slot->processFailed.load(), "Faulted Chain plugin remained active");
+    require(host->getStats().processFailures == failures + 1, "Chain plugin fault must be recorded once");
+
+    process();
+    checkParallelRoute();
+    require(processor->samples == processedSamples + blockSize, "Faulted Chain plugin ran again");
+    require(audio.getMagnitude(0, 0, blockSize) == 0.0f && audio.getMagnitude(1, 0, blockSize) == 0.0f,
+            "Faulted Chain plugin produced output in a later block");
+    require(host->getStats().processFailures == failures + 1, "Disabled Chain plugin was counted as a new failure");
+}
+
 int main()
 {
     try
@@ -286,6 +355,9 @@ int main()
         require(installRealtimeAllocationAudit(), "Release CRT allocation interception was not installed");
         verifyStartupRouting();
         verifyBusQueryLatency();
+        for (bool throws : {true, false})
+            for (bool bypass : {false, true})
+                verifyChainFaultContainment(throws, bypass);
         // Malicious latency and invalid samples must never reach buffers or the device.
         for (int latency : {-1, std::numeric_limits<int>::max(), 480001}) {
             DryDelay dry; bool rejected = false;
