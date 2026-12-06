@@ -636,7 +636,10 @@ String HostIpcServer::processRequest(const String& json)
         request.errorMessage = response["error"]["message"].toString();
         if (request.errorMessage.isEmpty()) request.errorMessage = response["message"].toString();
         if (request.errorMessage.isEmpty()) request.errorMessage = "Host command failed";
-        return withEnvelope(lightHostModern::ipc::errorResponse(request), request.id);
+        auto error = lightHostModern::ipc::errorResponseObject(request);
+        if (request.command == "select-audio-device" && response["audioSelection"].isObject())
+            error.getDynamicObject()->setProperty("audioSelection", response["audioSelection"]);
+        return withEnvelope(JSON::toString(error, true), request.id);
     }
     const auto serialized = withEnvelope(JSON::toString(response, true), request.id);
     if (serialized.getNumBytesAsUTF8() > lightHostModern::ipc::maxMessageBytes)
