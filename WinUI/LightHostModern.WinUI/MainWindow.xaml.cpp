@@ -72,7 +72,8 @@ namespace
     {
         const auto code = extractString(json, "code");
         if (code == "operating_error") return localization.translatedSource(hs(extractString(json, "message", "Command failed")));
-        if (code == "session_capture_failed" || code == "session_save_failed" || code == "session_read_only")
+        if (code == "session_capture_failed" || code == "session_save_failed" || code == "session_read_only"
+            || code == "state_capture_failed" || code == "state_capture_timeout")
             return localization.text("ipc.error." + code, hs(extractString(json, "message", "Session operation failed")).c_str());
         if (code == "configuration_superseded" || code == "audio_configuration_failed")
             return localization.text("ipc." + code, hs(extractString(json, "message", "Audio selection failed")).c_str());
@@ -5353,14 +5354,108 @@ namespace winrt::LightHostModernWinUI::implementation
 
     winrt::fire_and_forget MainWindow::prepareNormalClose()
     {
-        auto lifetime=get_strong();if(pendingNormalClose||windowClosing)co_return;pendingNormalClose=true;
-        normalCloseDeadline=GetTickCount64()+5000;RootLayout().IsHitTestVisible(false);
-        if(operatingPresenter)operatingPresenter->freezeEdits(true);
-        bool saved=true;try{if(operatingPresenter)saved=co_await operatingPresenter->flushPending(normalCloseDeadline);}catch(...){saved=false;}
-        pendingNormalClose=false;normalCloseDeadline=0;
-        if(windowClosing)co_return;
-        if(!saved){RootLayout().IsHitTestVisible(true);if(operatingPresenter)operatingPresenter->freezeEdits(false);showNotification(localization.translatedSource(L"Pending chain edits could not be sent. A local recovery copy was kept. Try closing again after reconnecting.").c_str());co_return;}
-        co_await finishNormalCloseAsync();
+        auto lifetime = get_strong();
+        winrt::apartment_context ui;
+        if (pendingNormalClose || windowClosing) co_return;
+        const auto showQuitPending = [&] {
+            showNotification(localization.text("close.quitPending",
+                L"The host is still processing quit. This window will close when the host finishes.").c_str());
+        };
+        if (quitRequestPending)
+        {
+            showQuitPending();
+            co_return;
+        }
+
+        pendingNormalClose = true;
+        normalCloseDeadline = GetTickCount64() + 5000;
+        const bool hitTestVisible = RootLayout().IsHitTestVisible();
+        const bool editsFrozen = operatingPresenter && operatingPresenter->editsFrozen();
+        RootLayout().IsHitTestVisible(false);
+        if (operatingPresenter) operatingPresenter->freezeEdits(true);
+        bool inputRestored = false;
+        const auto restoreInput = [&] {
+            if (inputRestored) return;
+            RootLayout().IsHitTestVisible(hitTestVisible);
+            if (operatingPresenter) operatingPresenter->freezeEdits(editsFrozen);
+            inputRestored = true;
+        };
+
+        bool saved = true;
+        try { if (operatingPresenter) saved = co_await operatingPresenter->flushPending(normalCloseDeadline); }
+        catch (...) { saved = false; }
+        pendingNormalClose = false;
+        normalCloseDeadline = 0;
+        if (windowClosing) co_return;
+        if (!saved)
+        {
+            restoreInput();
+            showNotification(localization.translatedSource(L"Pending chain edits could not be sent. A local recovery copy was kept. Try closing again after reconnecting.").c_str());
+            co_return;
+        }
+        if (!closeQuitsHost)
+        {
+            co_await finishNormalCloseAsync();
+            co_return;
+        }
+
+        quitRequestPending = true;
+        // The close request must not wait behind a stalled UI command. Keep the
+        // regular transport and presenters alive until the host accepts quit.
+        const auto process = hostConnection->hostProcess;
+        const auto hostExited = [&] { return process && WaitForSingleObject(process->get(), 0) == WAIT_OBJECT_0; };
+        auto outcome = lightHostModern::ipc::QuitOutcome::refused;
+        std::string response;
+        std::shared_ptr<lightHostModern::ipc::ClientState> transport;
+        try { transport = std::make_shared<lightHostModern::ipc::ClientState>(); }
+        catch (...) { winUILog("Could not open transport for host quit."); }
+        if (transport)
+        {
+            transport->hostSession = hostConnection->session;
+            try
+            {
+                if (!hostExited())
+                    response = to_string(co_await lightHostModern::ipc::requestAsync(transport, hostPipeName, "quit-host", 1000));
+            }
+            catch (...) { winUILog("Host quit response could not be read."); }
+            outcome = lightHostModern::ipc::quitOutcome(*transport, response, hostExited());
+            if (outcome == lightHostModern::ipc::QuitOutcome::pending && !windowClosing)
+            {
+                restoreInput();
+                showQuitPending();
+            }
+            while (outcome == lightHostModern::ipc::QuitOutcome::pending && !windowClosing)
+            {
+                co_await winrt::resume_after(std::chrono::milliseconds(250));
+                co_await ui;
+                if (windowClosing) break;
+                // A read-only request reconciles the original operation ID. If
+                // the host exited before another status read, use its handle.
+                try
+                {
+                    if (!hostExited())
+                        (void) co_await lightHostModern::ipc::requestAsync(transport, hostPipeName, "hello", 1000);
+                }
+                catch (...) { winUILog("Still waiting to confirm the original quit request."); }
+                outcome = lightHostModern::ipc::quitOutcome(*transport, response, hostExited());
+            }
+            transport->close();
+        }
+
+        quitRequestPending = false;
+        if (windowClosing) co_return;
+        if (outcome == lightHostModern::ipc::QuitOutcome::completed)
+        {
+            co_await finishNormalCloseAsync();
+            co_return;
+        }
+        restoreInput();
+        const auto reason = response.empty()
+            ? localization.text("close.quitUnconfirmed", L"Could not confirm that the host can quit.")
+            : ipcErrorText(response, localization);
+        showNotification(localization.format("close.quitRefused",
+            L"{0} The window remains open. Try closing it again after resolving the problem.",
+            {std::wstring(reason)}).c_str());
     }
 
     winrt::Windows::Foundation::IAsyncAction MainWindow::finishNormalCloseAsync()
@@ -5379,15 +5474,6 @@ namespace winrt::LightHostModernWinUI::implementation
         if(notificationTimer)notificationTimer.Stop();
         if (refreshTimer) refreshTimer.Stop();
         hostConnection->close();
-        if (closeQuitsHost)
-        {
-            // Closing must not wait behind a stalled plugin command in the UI
-            // FIFO. Cancel it first, then make one bounded quit attempt.
-            auto shutdownTransport = std::make_shared<lightHostModern::ipc::ClientState>();
-            try { co_await lightHostModern::ipc::requestAsync(shutdownTransport, hostPipeName, "quit-host", 1000); }
-            catch (...) { winUILog("Host quit request failed during normal close; continuing UI shutdown."); }
-            shutdownTransport->close();
-        }
 
         co_await updateService->cancelAndWaitAsync();
         normalCloseReady=true;Close();

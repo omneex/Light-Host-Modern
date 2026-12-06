@@ -1555,6 +1555,7 @@ String HostIpcServer::buildSnapshot()
         "\"audioSelection\":" + JSON::toString(engine.getAudioSelectionState(), true) + ","
         "\"operating\":" + JSON::toString(engine.getOperatingState(), true) + ","
         "\"hostPid\":" + String((int64) GetCurrentProcessId()) + ","
+        "\"hostCreated\":" + quote(String(lightHostModern::processCreationTime(GetCurrentProcess()))) + ","
         "\"hostExecutable\":" + quote(File::getSpecialLocation(File::currentExecutableFile).getFullPathName()) + ","
 		"\"activePluginCount\":" + String((int) activePlugins.size()) + ","
 		"\"monoInputs\":" + String(engine.isMonoInputs() ? "true" : "false") + ","

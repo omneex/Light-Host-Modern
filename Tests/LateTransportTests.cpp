@@ -80,5 +80,82 @@ int main()
         require(effects == 1 && late.size() == 1 && extractString(late.front(), "code") == "host_restarted", "Restart silently repeated an action");
         require(state->hostSession == "host-two", "Snapshot did not establish the new session");
     });
+    tests.run("quit refusal is terminal and a later user request can succeed", [] {
+        int quits = 0;
+        const auto makeTransport = [&] {
+            auto state = std::make_shared<ClientState>();
+            state->transport = [&](const auto&, const std::string& wire, DWORD) {
+                const auto command = extractString(wire, "command");
+                if (command == "hello") return reply(wire, L"ok");
+                require(command == "quit-host", "Unexpected transport command");
+                if (++quits == 1)
+                {
+                    auto failure = parseObject(reply(wire, L"error"));
+                    failure.SetNamedValue(L"code", JsonValue::CreateStringValue(L"session_capture_failed"));
+                    return winrt::to_string(failure.Stringify());
+                }
+                return reply(wire, L"ok");
+            };
+            return state;
+        };
+        auto state = makeTransport();
+        auto response = winrt::to_string(requestAsync(state, L"simulated", "quit-host").get());
+        require(quitOutcome(*state, response, false) == QuitOutcome::refused
+            && extractString(response, "code") == "session_capture_failed" && quits == 1,
+            "A refused quit was treated as a close");
+        state = makeTransport();
+        response = winrt::to_string(requestAsync(state, L"simulated", "quit-host").get());
+        require(quitOutcome(*state, response, false) == QuitOutcome::completed && quits == 2,
+            "A successful manual retry did not confirm quit");
+    });
+    tests.run("delayed quit uses the original request after the connection drops", [] {
+        auto state = std::make_shared<ClientState>();
+        state->hostSession = "host-one";
+        int quits = 0, queries = 0;
+        std::string originalId;
+        state->transport = [&](const auto&, const std::string& wire, DWORD) {
+            const auto command = extractString(wire, "command");
+            if (command == "hello") return reply(wire, L"ok");
+            if (command == "quit-host")
+            {
+                ++quits;
+                originalId = extractString(wire, "id");
+                auto pending = parseObject(reply(wire, L"operation"));
+                pending.SetNamedValue(L"operationState", JsonValue::CreateStringValue(L"queued"));
+                return winrt::to_string(pending.Stringify());
+            }
+            require(command == "operation-status"
+                && extractArray(wire, "args").GetStringAt(0) == winrt::to_hstring(originalId), "Quit lookup lost its original ID");
+            if (++queries == 1) return std::string{};
+            auto result = parseObject(reply(wire, L"operation"));
+            result.SetNamedValue(L"operationState", JsonValue::CreateStringValue(queries == 2 ? L"running" : L"completed"));
+            result.SetNamedValue(L"result", parseObject(reply(wire, L"ok")));
+            return winrt::to_string(result.Stringify());
+        };
+        auto response = winrt::to_string(requestAsync(state, L"simulated", "quit-host").get());
+        require(quitOutcome(*state, response, false) == QuitOutcome::pending, "A lost result closed the window prematurely");
+        requestAsync(state, L"simulated", "hello").get();
+        require(quitOutcome(*state, response, false) == QuitOutcome::pending, "A running quit was treated as terminal");
+        requestAsync(state, L"simulated", "hello").get();
+        require(quitOutcome(*state, response, false) == QuitOutcome::completed && quits == 1 && queries == 3,
+            "Reconciliation did not complete the original quit exactly once");
+    });
+    tests.run("a disconnect confirms quit only with a terminal result or a known host exit", [] {
+        auto state = std::make_shared<ClientState>();
+        std::string response;
+        require(quitOutcome(*state, response, false) == QuitOutcome::refused, "Unsent quit was treated as pending");
+        state->pending.push_back({"quit", "host-one"});
+        require(quitOutcome(*state, response, false) == QuitOutcome::pending, "Disconnect fabricated completion");
+        require(quitOutcome(*state, response, true) == QuitOutcome::completed, "Known host exit did not confirm shutdown");
+        response = transportError("host_restarted", "The host changed");
+        require(quitOutcome(*state, response, true) == QuitOutcome::refused, "An old process exit overrode a new host's reply");
+    });
+    tests.run("host exit tracking requires the process creation identity", [] {
+        const auto pid = GetCurrentProcessId();
+        const auto creation = lightHostModern::processCreationTime(GetCurrentProcess());
+        require(creation > 0 && openVerifiedHostProcess(pid, std::to_string(creation))
+            && !openVerifiedHostProcess(pid, std::to_string(creation + 1))
+            && !openVerifiedHostProcess(pid, ""), "A host PID could be accepted without a matching creation time");
+    });
     return tests.result();
 }

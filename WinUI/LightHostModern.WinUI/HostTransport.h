@@ -2,6 +2,7 @@
 
 #include "../../Source/IpcPipe.h"
 #include "../../Source/IpcSchema.h"
+#include "../../Source/ProcessMetrics.h"
 #include "HostJson.h"
 #include <condition_variable>
 #include <memory>
@@ -288,5 +289,31 @@ inline winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(
     }
     catch (winrt::hresult_error const&) { co_return L""; }
     catch (std::exception const&) { co_return winrt::to_hstring(transportError("invalid_arguments", "Invalid host command arguments")); }
+}
+
+enum class QuitOutcome { pending, completed, refused };
+
+inline std::shared_ptr<Handle> openVerifiedHostProcess(DWORD pid, const std::string& expectedCreation)
+{
+    if (!pid || expectedCreation.empty()) return {};
+    auto process = std::make_shared<Handle>(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!*process) return {};
+    const auto creation = processCreationTime(process->get());
+    return creation && std::to_string(creation) == expectedCreation ? process : nullptr;
+}
+
+// A dedicated quit transport has one mutation. After each awaited request, its
+// pending record and any reconciled result belong to that original quit.
+inline QuitOutcome quitOutcome(ClientState& state, std::string& response, bool hostExited)
+{
+    if (response.empty())
+    {
+        auto late = state.takeLateResults();
+        if (!late.empty()) response = std::move(late.front());
+    }
+    if (extractString(response, "status") == "ok") return QuitOutcome::completed;
+    if (extractString(response, "status") == "error") return QuitOutcome::refused;
+    if (hostExited) return QuitOutcome::completed;
+    return state.pending.empty() ? QuitOutcome::refused : QuitOutcome::pending;
 }
 }

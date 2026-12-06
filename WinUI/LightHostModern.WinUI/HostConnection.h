@@ -15,6 +15,7 @@ public:
     std::shared_ptr<ipc::ClientState> meters = std::make_shared<ipc::ClientState>();
     std::wstring pipeName;
     std::string snapshotJson, session;
+    std::shared_ptr<ipc::Handle> hostProcess;
     uint64_t sequence = 0;
     bool snapshotNeeded = true, connected = false, closed = false;
 
@@ -108,8 +109,17 @@ public:
             if (!parseSnapshotObject(complete).HasKey(L"snapshotId"))
                 co_return winrt::to_hstring(transportError("snapshot_capacity", "The complete snapshot exceeds the client capacity"));
             if (deadline && GetTickCount64() >= deadline) co_return L"";
+            const auto currentSession = winrt::to_string(hostSession);
+            if (session != currentSession || !hostProcess)
+            {
+                hostProcess.reset();
+                const auto pid = manifest.GetNamedNumber(L"hostPid", 0);
+                if (pid > 0 && pid <= UINT32_MAX && std::floor(pid) == pid)
+                    hostProcess = openVerifiedHostProcess(static_cast<DWORD>(pid),
+                        winrt::to_string(manifest.GetNamedString(L"hostCreated", L"")));
+            }
             snapshotJson = std::move(complete);
-            session = winrt::to_string(hostSession); sequence = static_cast<uint64_t>(cursor);
+            session = currentSession; sequence = static_cast<uint64_t>(cursor);
             snapshotNeeded = false; connected = true;
             co_return winrt::to_hstring(snapshotJson);
         }
