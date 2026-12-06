@@ -201,21 +201,27 @@ struct RoutingRuntime
                         if (physical >= 0 && physical < n.slot->inputChannels) n.view.copyFrom(physical, 0, n.storage, c, 0, samples);
                     }
                     n.slot->captureDry(n.view); n.midi.clear();
+                    bool processingFailed = false;
                     try {
                         n.slot->processor->processBlock(n.view, n.midi);
-                        if (lightHostModern::audioLimits::sanitize(n.view)) {
-                            n.slot->processDisabled.store(true); n.slot->processFailed.store(true);
-                            failures.fetch_add(1, std::memory_order_relaxed); n.storage.clear();
-                        }
+                        processingFailed = lightHostModern::audioLimits::sanitize(n.view);
                         if (n.usesMidi
                             && n.midi.data.getAllocatedCapacity() < lightHostModern::midiCapacityBytes)
                             n.midiNeedsRepair.store(true, std::memory_order_relaxed);
                     }
-                    catch (...) { n.slot->processDisabled.store(true); n.slot->processFailed.store(true); failures.fetch_add(1); n.storage.clear(); }
-                    n.slot->mixDry(n.view, n.slot->bypassed.load(std::memory_order_relaxed));
+                    catch (...) { processingFailed = true; }
+                    if (processingFailed) {
+                        n.slot->processDisabled.store(true);
+                        n.slot->processFailed.store(true);
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        n.view.clear();
+                    } else {
+                        n.slot->mixDry(n.view, n.slot->bypassed.load(std::memory_order_relaxed));
+                    }
                     n.storage.clear();
                     if (!n.slot->layoutMatches()) n.slot->layoutPending.store(true);
-                    if (!n.slot->layoutPending.load()) for (int c = 0; c < n.layout.outputs; ++c) {
+                    // A fault discards the entire block, including the slot's dry mix.
+                    if (!processingFailed && !n.slot->layoutPending.load()) for (int c = 0; c < n.layout.outputs; ++c) {
                         const int physical = n.layout.outputPorts.empty() ? c : n.layout.outputPorts[static_cast<size_t>(c)].physical;
                         if (physical >= 0 && physical < n.slot->outputChannels) n.storage.copyFrom(c, 0, n.view, physical, 0, samples);
                     }
