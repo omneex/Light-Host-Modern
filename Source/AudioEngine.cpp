@@ -710,11 +710,11 @@ void AudioEngine::loadActivePlugins()
     synchronizeGraph(*snapshot);
     {
         RealtimeHostProcessor::ScopedSuspension suspension(hostProcessor);
+        hostProcessor.publishSnapshot(snapshot);
         if (previous)
             for (const auto& old : previous->slots)
                 if (old && std::find(snapshot->slots.begin(), snapshot->slots.end(), old) == snapshot->slots.end())
                     PluginWindow::closeCurrentlyOpenWindowsFor(*old->processor);
-        hostProcessor.publishSnapshot(std::move(snapshot));
     }
     ++chainVersion;
     clearLightHostModernCrashContext();
@@ -1356,7 +1356,18 @@ void AudioEngine::changeListenerCallback(ChangeBroadcaster* changed)
 			markSettingsDirty();
 		}
 	}
-	else if (changed == &deviceManager) deviceController.devicesChanged();
+    else if (changed == &deviceManager)
+    {
+        deviceController.devicesChanged();
+        // The driver can restart without a channel-selection command.
+        if (auto* device = deviceManager.getCurrentAudioDevice(); isChainMode() && device && device->isOpen())
+        {
+            const auto snapshot = hostProcessor.getActiveSnapshot();
+            const auto channels = PhysicalAudioChannels::fromMasks(device->getActiveInputChannels(), device->getActiveOutputChannels());
+            if (snapshot && !(snapshot->physicalChannels == channels))
+                loadActivePlugins();
+        }
+    }
 }
 
 void AudioEngine::markSettingsDirty()

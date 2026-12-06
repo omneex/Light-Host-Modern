@@ -30,6 +30,12 @@ PluginSlot::~PluginSlot()
 	catch (...) { lightHostModernLog("Plugin threw during release; processor destruction continues"); }
 }
 
+bool PluginSlot::isPreparedFor(double rate, int block) const noexcept
+{
+    return prepared && preparedSampleRate == rate && preparedBlockSize == block
+        && preparedChannels == jmax(inputChannels, outputChannels);
+}
+
 void PluginSlot::prepare(double sampleRateIn, int blockSizeIn, int hostChannels)
 {
 	if (processor == nullptr)
@@ -41,7 +47,7 @@ void PluginSlot::prepare(double sampleRateIn, int blockSizeIn, int hostChannels)
 	const int channels = jmax(inputs, outputs);
 	if (channels > RealtimeHostProcessor::maxScratchChannels)
 		throw std::invalid_argument("Plugin layout exceeds 256 channels");
-	if (prepared && preparedSampleRate == sampleRateIn && preparedBlockSize == blockSizeIn && preparedChannels == channels)
+	if (isPreparedFor(sampleRateIn, blockSizeIn))
     {
         dryDelay.prepare(hostChannels, blockSizeIn, latencySamples, sampleRateIn);
         return;
@@ -108,17 +114,6 @@ void PluginSlot::processBypass(AudioBuffer<float>& buffer)
         buffer.copyFrom(ch, 0, dryDelay.output(), ch, 0, buffer.getNumSamples());
 }
 
-bool PluginSlot::refreshLatency()
-{
-    if (!prepared || processor == nullptr) return true;
-    const int next = requestedLatency.load();
-    if (next == latencySamples) { latencyPlanDirty = false; return true; }
-    const bool compatible = dryDelay.prepare(dryDelay.channels(), preparedBlockSize, next, preparedSampleRate);
-    latencySamples = next;
-    latencyPlanDirty = false;
-    return compatible;
-}
-
 RealtimeHostProcessor::ScopedSuspension::ScopedSuspension(RealtimeHostProcessor& processor, bool fadeOnResume)
     : owner(processor), lock(processor.controlMutex),
       wasSuspended(owner.processingSuspended.exchange(true)), fade(fadeOnResume)
@@ -171,48 +166,107 @@ void RealtimeHostProcessor::refreshLatencies(bool force)
     const std::lock_guard<std::recursive_mutex> lock(controlMutex);
     const auto snapshot = activeSnapshot;
     if (!snapshot) return;
-    bool changed = force;
-    for (const auto& slot : snapshot->slots)
-        if (slot && slot->processor && slot->prepared && slot->hasPendingLatency()) changed = true;
-    if (!changed) return;
+    // Remember a rejected combination, since a later change to any slot can
+    // make an unchanged request from another slot fit the same budget.
+    std::vector<std::pair<PluginSlot*, int>> requests;
+    for (const auto& slot : snapshot->slots) {
+        if (!slot || !slot->prepared || slot->processDisabled.load()) continue;
+        const auto requested = slot->nextLatency();
+        if (slot->latencyPlanDirty || requested != slot->getLatencySamples())
+            requests.emplace_back(slot.get(), requested);
+    }
+    if (!force) {
+        if (requests.empty()) { rejectedLatencyPlan.clear(); return; }
+        if (requests == rejectedLatencyPlan) return;
+    }
     ScopedSuspension suspension(*this, false);
-    buffersReady.store(false);
+
+    struct SlotLatencyChange
+    {
+        PluginSlot* slot;
+        int requested;
+        std::optional<DryDelay> delay;
+        bool invalid = false;
+    };
+    std::vector<SlotLatencyChange> changes;
+    std::vector<PluginSlot*> serialOverflows;
+    std::map<const PluginSlot*, int> latencyOverrides;
     bool compatible = true;
-    snapshot->totalLatencySamples = 0;
-    for (const auto& slot : snapshot->slots)
-        if (slot && slot->prepared) {
-            try {
-                if (!snapshot->graphMode && slot->hasPendingLatency())
-                    lightHostModern::audioLimits::latency(snapshot->totalLatencySamples + lightHostModern::audioLimits::latency(slot->nextLatency(), currentSampleRate), currentSampleRate);
-                if (!slot->processDisabled.load()) compatible = slot->refreshLatency() && compatible;
-            } catch (const std::exception& error) {
-                slot->processDisabled.store(true); slot->processFailed.store(true);
-                processFailureCount.fetch_add(1, std::memory_order_relaxed);
-                lightHostModernLog("Invalid plugin latency; previous dry route retained: " + String(error.what()));
+    int totalLatency = 0;
+    auto routing = snapshot->routing;
+    String routingError;
+    try
+    {
+        auto request = requests.begin();
+        for (const auto& slot : snapshot->slots) {
+            if (!slot || !slot->prepared) continue;
+            auto latency = slot->getLatencySamples();
+            if (request != requests.end() && request->first == slot.get()) {
+                auto& change = changes.emplace_back(SlotLatencyChange{slot.get(), request->second, {}});
+                ++request;
+                try {
+                    const int requested = lightHostModern::audioLimits::latency(change.requested, currentSampleRate);
+                    if (!snapshot->graphMode)
+                        lightHostModern::audioLimits::latency(totalLatency + requested, currentSampleRate);
+                    bool slotCompatible;
+                    change.delay = slot->dryDelay.prepareReplacement(slot->dryDelay.channels(), slot->preparedBlockSize,
+                                                                     requested, slot->preparedSampleRate, slotCompatible);
+                    compatible = slotCompatible && compatible;
+                    latency = requested;
+                    if (snapshot->graphMode) latencyOverrides.emplace(slot.get(), latency);
+                } catch (const std::length_error& error) {
+                    change.invalid = true;
+                    lightHostModernLog("Invalid plugin latency; previous dry route retained: " + String(error.what()));
+                }
             }
             if (!snapshot->graphMode) {
-                const auto next = static_cast<int64>(snapshot->totalLatencySamples) + slot->getLatencySamples();
-                if (next > lightHostModern::audioLimits::maximumLatency(currentSampleRate)) {
-                    slot->processDisabled.store(true); slot->processFailed.store(true); slot->release();
-                } else snapshot->totalLatencySamples = static_cast<int>(next);
+                if (totalLatency + latency > lightHostModern::audioLimits::maximumLatency(currentSampleRate))
+                    serialOverflows.push_back(slot.get());
+                else totalLatency += latency;
             }
         }
-    if (snapshot->graphMode)
+        if (snapshot->graphMode) {
+            try {
+                routing = RoutingRuntime::compile(*snapshot, latencyOverrides);
+                totalLatency = routing->latency;
+            } catch (const std::invalid_argument& error) {
+                routing.reset();
+                routingError = String(error.what());
+                lightHostModernLog("Routing latency update failed; output silenced: " + routingError);
+            }
+        }
+        compatible = globalControls.prepare(preparedHostChannels, currentBlockSize, totalLatency, currentSampleRate)
+            && compatible;
+    }
+    catch (const std::exception& error)
     {
-        try {
-            snapshot->routing = RoutingRuntime::compile(*snapshot);
-            snapshot->routingError.clear();
-            snapshot->totalLatencySamples = snapshot->routing->latency;
-        } catch (const std::exception& e) {
-            lightHostModernLog("Routing latency update failed; output silenced: " + String(e.what()));
-            snapshot->routing.reset(); snapshot->totalLatencySamples = 0;
-            snapshot->routingError = String(e.what());
+        rejectedLatencyPlan = std::move(requests);
+        lightHostModernLog("Plugin latency refresh rejected; previous audio route retained: " + String(error.what()));
+        return;
+    }
+
+    rejectedLatencyPlan.clear();
+    for (auto& change : changes) {
+        auto& slot = *change.slot;
+        if (change.invalid) {
+            slot.processDisabled.store(true); slot.processFailed.store(true);
+            processFailureCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            if (change.delay) slot.dryDelay = std::move(*change.delay);
+            slot.latencySamples = change.requested;
+            slot.acknowledgeLatencyPlan();
         }
     }
-    setLatencySamples(snapshot->totalLatencySamples);
-    compatible = globalControls.prepare(preparedHostChannels, currentBlockSize, snapshot->totalLatencySamples, currentSampleRate) && compatible;
+    for (auto* slot : serialOverflows) {
+        slot->processDisabled.store(true); slot->processFailed.store(true);
+        try { slot->release(); }
+        catch (...) { lightHostModernLog("Plugin threw while releasing a slot that exceeded the serial latency limit"); }
+    }
+    snapshot->routing = std::move(routing);
+    snapshot->routingError = std::move(routingError);
+    snapshot->totalLatencySamples = totalLatency;
+    setLatencySamples(totalLatency);
     if (!compatible) resumeFade.store(true);
-    buffersReady.store(true);
 }
 
 RealtimeHostProcessor::RealtimeHostProcessor()
@@ -237,14 +291,16 @@ void RealtimeHostProcessor::publishSnapshot(std::shared_ptr<ChainSnapshot> snaps
 	if (snapshot) for (const auto& slot : snapshot->slots)
 		if (slot && jmax(slot->inputChannels, slot->outputChannels) > maxScratchChannels)
 			throw std::invalid_argument("Plugin layout exceeds 256 channels");
+	if (activeSnapshot) retiredSnapshots.reserve(retiredSnapshots.size() + 1);
 	if (snapshot != nullptr)
 		prepareSnapshot(*snapshot);
-    else { setLatencySamples(0); globalControls.prepare(preparedHostChannels, currentBlockSize, 0, currentSampleRate); }
+    else { globalControls.prepare(preparedHostChannels, currentBlockSize, 0, currentSampleRate); setLatencySamples(0); }
 
 	if (auto previous = activeSnapshot)
 		retiredSnapshots.push_back(std::move(previous));
 
 	activeSnapshot = std::move(snapshot);
+	rejectedLatencyPlan.clear();
     static_assert(std::atomic<ChainSnapshot*>::is_always_lock_free, "Audio snapshot publication must be lock-free");
     realtimeSnapshot.store(activeSnapshot.get(), std::memory_order_release);
 	collectRetiredSnapshots();
@@ -353,8 +409,12 @@ void RealtimeHostProcessor::prepareToPlay(double sampleRate, int maximumExpected
 
 	if (auto snapshot = getActiveSnapshot())
     {
-        try { prepareSnapshot(*snapshot); }
+        try {
+            prepareSnapshot(*snapshot);
+            rejectedLatencyPlan.clear();
+        }
         catch (const std::exception& error) {
+            buffersReady.store(false);
             if (!snapshot->graphMode) throw;
             snapshot->routing.reset(); snapshot->totalLatencySamples = 0;
             setLatencySamples(0);
@@ -376,6 +436,18 @@ void RealtimeHostProcessor::releaseResources()
 
 void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages)
 {
+    processBlock(buffer, midiMessages, nullptr);
+}
+
+void RealtimeHostProcessor::processDeviceBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages,
+    const PhysicalAudioChannels& channels)
+{
+    processBlock(buffer, midiMessages, &channels);
+}
+
+void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages,
+    const PhysicalAudioChannels* deviceChannels)
+{
     lightHostModern::realtimeAudit::Scope audit(lightHostModern::realtimeAudit::Origin::host);
     ScopedNoDenormals noDenormals;
     // The second check closes the race with a controller suspending between the
@@ -391,9 +463,10 @@ void RealtimeHostProcessor::processBlock(AudioBuffer<float>& buffer, MidiBuffer&
     lastInputLevel.store(collect ? inputMeters.process(buffer.getArrayOfReadPointers(), channels, buffer.getNumSamples())
                                 : buffer.getMagnitude(0, buffer.getNumSamples()), std::memory_order_relaxed);
     inputPresentation.process(lastInputLevel.load(std::memory_order_relaxed), buffer.getNumSamples(), currentSampleRate);
-    // Keep the dry bypass path silent too, until the saved routing is ready.
+    // Validate the same snapshot used below, including before taking the dry bypass path.
     auto* const snapshot = realtimeSnapshot.load(std::memory_order_acquire);
-    if (!snapshot || (snapshot->graphMode && !snapshot->routing))
+    if (!snapshot || (snapshot->graphMode && (!snapshot->routing
+        || (deviceChannels && !(snapshot->physicalChannels == *deviceChannels)))))
     {
         buffer.clear();
         lastOutputLevel.store(collect ? outputMeters.process(nullptr, 0, buffer.getNumSamples()) : 0.0f, std::memory_order_relaxed);
@@ -512,7 +585,8 @@ void RealtimeHostProcessor::prepareMidiBuffer(MidiBuffer& buffer)
 
 void RealtimeHostProcessor::prepareSnapshot(ChainSnapshot& snapshot)
 {
-    buffersReady.store(false);
+	std::vector<std::pair<PluginSlot*, DryDelay>> preparedDelays;
+	std::vector<PluginSlot*> serialOverflows;
 	lightHostModernLog("RealtimeHostProcessor prepareSnapshot begin slots=" + String((int) snapshot.slots.size()));
 	snapshot.sampleRate = currentSampleRate;
 	snapshot.blockSize = currentBlockSize;
@@ -525,8 +599,19 @@ void RealtimeHostProcessor::prepareSnapshot(ChainSnapshot& snapshot)
 			continue;
 
 		snapshot.maxPluginChannels = jmax(snapshot.maxPluginChannels, jmax(slot->inputChannels, slot->outputChannels));
+		const int dryChannels = snapshot.graphMode ? jmax(1, jmax(slot->inputChannels, slot->outputChannels))
+		                                          : preparedHostChannels;
 
-		try
+		if (slot->isPreparedFor(currentSampleRate, currentBlockSize))
+		{
+			// Candidate graphs can share a slot with the current route. Keep its
+			// dry history and channel layout intact until the graph is accepted.
+			bool compatible;
+			if (auto replacement = slot->dryDelay.prepareReplacement(dryChannels, currentBlockSize,
+			        slot->getLatencySamples(), currentSampleRate, compatible))
+				preparedDelays.emplace_back(slot.get(), std::move(*replacement));
+		}
+		else try
 		{
 			setLightHostModernCrashContext("RealtimeHostProcessor::prepareSnapshot prepare '" + slot->description.name
 				+ "' sampleRate=" + String(currentSampleRate)
@@ -534,7 +619,7 @@ void RealtimeHostProcessor::prepareSnapshot(ChainSnapshot& snapshot)
 				+ " inputs=" + String(slot->inputChannels)
 				+ " outputs=" + String(slot->outputChannels));
 			lightHostModernLog("RealtimeHostProcessor prepare slot begin '" + slot->description.name + "'");
-			slot->prepare(currentSampleRate, currentBlockSize, snapshot.graphMode ? jmax(1, jmax(slot->inputChannels, slot->outputChannels)) : preparedHostChannels);
+			slot->prepare(currentSampleRate, currentBlockSize, dryChannels);
 			lightHostModernLog("RealtimeHostProcessor prepare slot completed '" + slot->description.name + "'");
 		}
 		catch (const std::exception& e)
@@ -555,8 +640,7 @@ void RealtimeHostProcessor::prepareSnapshot(ChainSnapshot& snapshot)
         if (!snapshot.graphMode && slot->prepared) {
             const auto total = static_cast<int64>(snapshot.totalLatencySamples) + slot->getLatencySamples();
             if (total > lightHostModern::audioLimits::maximumLatency(currentSampleRate)) {
-                slot->processDisabled.store(true); slot->processFailed.store(true); slot->release();
-                processFailureCount.fetch_add(1, std::memory_order_relaxed);
+                serialOverflows.push_back(slot.get());
             } else snapshot.totalLatencySamples = static_cast<int>(total);
         }
 	}
@@ -573,10 +657,22 @@ void RealtimeHostProcessor::prepareSnapshot(ChainSnapshot& snapshot)
             lightHostModernLog("Routing unavailable; output silenced: " + snapshot.routingError);
         }
     }
-	setLatencySamples(snapshot.totalLatencySamples);
-    globalControls.prepare(preparedHostChannels, currentBlockSize, snapshot.totalLatencySamples, currentSampleRate);
+    try {
+        globalControls.prepare(preparedHostChannels, currentBlockSize, snapshot.totalLatencySamples, currentSampleRate);
+    } catch (const std::exception& error) {
+        lightHostModernLog("Snapshot latency rejected; previous audio route retained: " + String(error.what()));
+        throw;
+    }
+    for (auto& [slot, delay] : preparedDelays) slot->dryDelay = std::move(delay);
+    for (auto* slot : serialOverflows) {
+        slot->processDisabled.store(true); slot->processFailed.store(true);
+        processFailureCount.fetch_add(1, std::memory_order_relaxed);
+        try { slot->release(); }
+        catch (...) { lightHostModernLog("Plugin threw while releasing a slot that exceeded the serial latency limit"); }
+    }
     for (const auto& slot : snapshot.slots) if (slot) slot->acknowledgeLatencyPlan();
-    buffersReady.store(true);
+    setLatencySamples(snapshot.totalLatencySamples);
+	buffersReady.store(true);
 	lightHostModernLog("RealtimeHostProcessor prepareSnapshot completed latencySamples=" + String(snapshot.totalLatencySamples));
 }
 

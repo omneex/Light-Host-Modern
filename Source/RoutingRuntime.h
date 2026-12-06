@@ -1,5 +1,6 @@
 #pragma once
 #include "RealtimeHostProcessor.h"
+#include <map>
 #include <stdexcept>
 
 // Everything here is allocated/compiled while processing is suspended. The audio
@@ -36,11 +37,12 @@ struct RoutingRuntime
     mutable std::atomic<int> telemetrySamples{0};
     std::vector<int> physicalInputs, physicalOutputs;
 
-    static std::shared_ptr<RoutingRuntime> compile(ChainSnapshot& snapshot)
+    static std::shared_ptr<RoutingRuntime> compile(const ChainSnapshot& snapshot,
+                                                  const std::map<const PluginSlot*, int>& latencyOverrides = {})
     {
         auto plan = std::make_shared<RoutingRuntime>();
         plan->gainStep = static_cast<float>(1.0 / jmax(1.0, snapshot.sampleRate * 0.005));
-        plan->physicalInputs = snapshot.physicalInputs; plan->physicalOutputs = snapshot.physicalOutputs;
+        plan->physicalInputs = snapshot.physicalChannels.inputs; plan->physicalOutputs = snapshot.physicalChannels.outputs;
         auto& graph = snapshot.graph;
         const auto error = graph.validate();
         if (error.isNotEmpty()) throw std::invalid_argument(error.toStdString());
@@ -109,7 +111,12 @@ struct RoutingRuntime
                 plan->memory.grow(static_cast<size_t>(e.delay) * e.layout.targetWidth * sizeof(float));
                 e.ring.resize(static_cast<size_t>(e.delay) * e.layout.targetWidth, 0.0f);
             }
-            const auto total = static_cast<int64>(arrival) + (node.slot ? node.slot->getLatencySamples() : 0);
+            int pluginLatency = 0;
+            if (node.slot) {
+                const auto planned = latencyOverrides.find(node.slot.get());
+                pluginLatency = planned == latencyOverrides.end() ? node.slot->getLatencySamples() : planned->second;
+            }
+            const auto total = static_cast<int64>(arrival) + pluginLatency;
             if (total > snapshot.sampleRate * 10) throw std::length_error("Routing delay exceeds ten seconds.");
             node.arrival = static_cast<int>(total);
             if (node.layout.kind == "output") plan->latency = node.arrival;

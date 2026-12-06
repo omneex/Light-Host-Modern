@@ -41,7 +41,6 @@ struct PluginSlot : private AudioProcessorListener
 	void processBypass(AudioBuffer<float>& buffer);
 	void captureDry(const AudioBuffer<float>& buffer);
 	void mixDry(AudioBuffer<float>& buffer, bool useDry);
-	bool refreshLatency();
 	int getLatencySamples() const noexcept { return latencySamples; }
     size_t dryBytes() const noexcept { return dryDelay.allocatedSamples() * sizeof(float); }
 	bool hasPendingLatency() const noexcept { return !processDisabled.load() && (latencyPlanDirty || requestedLatency.load() != latencySamples); }
@@ -78,6 +77,8 @@ struct PluginSlot : private AudioProcessorListener
 	int preparedChannels = 0;
 
 private:
+    friend class RealtimeHostProcessor;
+    bool isPreparedFor(double rate, int block) const noexcept;
 	void markStateDirty() noexcept { stateRevision.fetch_add(1); stateDirty.store(true, std::memory_order_relaxed); }
 	void audioProcessorParameterChanged(AudioProcessor*, int, float) override { markStateDirty(); }
 	void audioProcessorChanged(AudioProcessor* source, const ChangeDetails& details) override
@@ -94,6 +95,27 @@ private:
 };
 
 struct RoutingRuntime;
+struct PhysicalAudioChannels
+{
+    std::vector<int> inputs, outputs;
+
+    static PhysicalAudioChannels fromMasks(const BigInteger& inputs, const BigInteger& outputs)
+    {
+        const auto unpack = [](const BigInteger& mask) {
+            std::vector<int> channels;
+            for (int bit = mask.findNextSetBit(0); bit >= 0; bit = mask.findNextSetBit(bit + 1))
+                channels.push_back(bit);
+            return channels;
+        };
+        return {unpack(inputs), unpack(outputs)};
+    }
+
+    bool operator==(const PhysicalAudioChannels& other) const noexcept
+    {
+        return inputs == other.inputs && outputs == other.outputs;
+    }
+};
+
 struct ChainSnapshot
 {
 	double sampleRate = 44100.0;
@@ -107,7 +129,7 @@ struct ChainSnapshot
 	std::vector<std::shared_ptr<PluginSlot>> slots;
     bool graphMode = false;
     lightHostModern::RoutingGraph graph;
-    std::vector<int> physicalInputs, physicalOutputs;
+    PhysicalAudioChannels physicalChannels;
     std::shared_ptr<RoutingRuntime> routing;
     String routingError;
 };
@@ -172,6 +194,7 @@ public:
 		return inputs <= maxScratchChannels && outputs <= maxScratchChannels;
 	}
 	void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages) override;
+    void processDeviceBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages, const PhysicalAudioChannels& channels);
     // Call outside processing for a destination that should receive generated
     // MIDI up to the declared host capacity. Other destinations keep at most
     // their incoming byte count, which is a proven lower bound on their storage.
@@ -195,6 +218,7 @@ public:
 	void setStateInformation(const void*, int) override { }
 
 private:
+    void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midiMessages, const PhysicalAudioChannels* deviceChannels);
 	void prepareSnapshot(ChainSnapshot& snapshot);
 	void prepareBuffers();
 	void processSlot(PluginSlot& slot, AudioBuffer<float>& buffer, MidiBuffer& midiMessages);
@@ -202,6 +226,7 @@ private:
 	mutable std::shared_ptr<ChainSnapshot> activeSnapshot;
 	std::atomic<ChainSnapshot*> realtimeSnapshot { nullptr };
 	std::vector<std::shared_ptr<ChainSnapshot>> retiredSnapshots;
+	std::vector<std::pair<PluginSlot*, int>> rejectedLatencyPlan;
 	std::atomic<uint64> processFailureCount { 0 };
 	std::atomic<uint64> midiOverflowCount { 0 };
 	std::atomic<uint64> processedBlocks { 0 }, processedSamples { 0 }, inputMidiEvents { 0 }, outputMidiEvents { 0 };

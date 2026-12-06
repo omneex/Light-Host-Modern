@@ -1,5 +1,6 @@
 #pragma once
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <optional>
 #include "AudioLimits.h"
 
 // Controller-owned allocation; capture() only accesses prepared storage. The
@@ -9,12 +10,21 @@ class DryDelay
 public:
     bool prepare(int channels, int blockSize, int latency, double sampleRate)
     {
+        bool compatible;
+        if (auto replacement = prepareReplacement(channels, blockSize, latency, sampleRate, compatible))
+            *this = std::move(*replacement);
+        return compatible;
+    }
+
+    std::optional<DryDelay> prepareReplacement(int channels, int blockSize, int latency, double sampleRate,
+                                               bool& compatible) const
+    {
         lightHostModern::audioLimits::format(channels, blockSize, sampleRate);
         lightHostModern::audioLimits::latency(latency, sampleRate);
         const int transition = juce::jmax(1, static_cast<int>(sampleRate * 0.005));
         if (channels == history.getNumChannels() && blockSize == dry.getNumSamples()
-            && latency == delaySamples && rate == sampleRate) return true;
-        const bool compatible = rate == sampleRate && channels == history.getNumChannels()
+            && latency == delaySamples && rate == sampleRate) { compatible = true; return std::nullopt; }
+        compatible = rate == sampleRate && channels == history.getNumChannels()
             && latency <= validSamples;
         const int retainedDelay = compatible ? delaySamples : latency;
         using namespace lightHostModern::audioLimits;
@@ -23,27 +33,24 @@ public:
         if (total > static_cast<size_t>(std::numeric_limits<int>::max()) || bytes > maximumBufferBytes)
             throw std::length_error("Dry audio buffer exceeds the 64 MiB limit");
         const int capacity = static_cast<int>(total);
-        Reservation nextMemory(bytes);
-        juce::AudioBuffer<float> replacement(channels, capacity);
-        replacement.clear();
-        juce::AudioBuffer<float> nextDry(channels, blockSize);
-        nextDry.clear();
+        DryDelay replacement;
+        replacement.memory.grow(bytes);
+        replacement.history.setSize(channels, capacity);
+        replacement.history.clear();
+        replacement.dry.setSize(channels, blockSize);
+        replacement.dry.clear();
         const int retained = rate == sampleRate ? juce::jmin(validSamples, capacity - 1) : 0;
         for (int channel = 0; channel < juce::jmin(channels, history.getNumChannels()); ++channel)
             for (int age = 1; age <= retained; ++age)
-                replacement.setSample(channel, capacity - age, history.getSample(channel,
+                replacement.history.setSample(channel, capacity - age, history.getSample(channel,
                     (position + history.getNumSamples() - age) % history.getNumSamples()));
-        history = std::move(replacement);
-        dry = std::move(nextDry);
-        memory = std::move(nextMemory);
-        validSamples = retained;
-        position = 0;
-        oldDelaySamples = delaySamples;
-        transitionRemaining = compatible && latency != delaySamples ? transition : 0;
-        transitionLength = transition;
-        delaySamples = latency;
-        rate = sampleRate;
-        return compatible;
+        replacement.validSamples = retained;
+        replacement.oldDelaySamples = delaySamples;
+        replacement.transitionRemaining = compatible && latency != delaySamples ? transition : 0;
+        replacement.transitionLength = transition;
+        replacement.delaySamples = latency;
+        replacement.rate = sampleRate;
+        return replacement;
     }
 
     void capture(const juce::AudioBuffer<float>& input) noexcept

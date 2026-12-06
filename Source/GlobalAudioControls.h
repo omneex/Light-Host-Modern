@@ -15,8 +15,9 @@ public:
 
     bool prepare(int channels, int blockSize, int latency, double sampleRate)
     {
+        const bool compatible = dryDelay.prepare(channels, blockSize, latency, sampleRate);
         step = (float) (1.0 / juce::jmax(1.0, sampleRate * 0.005));
-        return dryDelay.prepare(channels, blockSize, latency, sampleRate);
+        return compatible;
     }
 
     void capture(const juce::AudioBuffer<float>& input) noexcept

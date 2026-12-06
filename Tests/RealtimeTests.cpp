@@ -1,4 +1,5 @@
 #include "RealtimeHostProcessor.h"
+#include "HostAudioPlayer.h"
 #include "RoutingRuntime.h"
 #include <functional>
 #include <iostream>
@@ -6,7 +7,11 @@
 #include <thread>
 #include <chrono>
 
-void lightHostModernLog(const String&) {}
+static std::atomic<int> delayRejectionLogs{0};
+void lightHostModernLog(const String& message)
+{
+    if (message.contains("latency") && message.contains("64 MiB")) ++delayRejectionLogs;
+}
 void setLightHostModernCrashContext(const String&) {}
 bool installRealtimeAllocationAudit();
 
@@ -347,12 +352,231 @@ static void verifyChainFaultContainment(bool throws, bool bypass)
     require(host->getStats().processFailures == failures + 1, "Disabled Chain plugin was counted as a new failure");
 }
 
+class MaskDevice final : public AudioIODevice
+{
+public:
+    MaskDevice() : AudioIODevice("Signal", "MaskTest") {}
+    StringArray getInputChannelNames() override { return {"Input 1", "Input 2"}; }
+    StringArray getOutputChannelNames() override { return {"Output 1", "Output 2"}; }
+    Array<double> getAvailableSampleRates() override { return {48000.0}; }
+    Array<int> getAvailableBufferSizes() override { return {64}; }
+    int getDefaultBufferSize() override { return 64; }
+    int getCurrentBufferSizeSamples() override { return 64; }
+    double getCurrentSampleRate() override { return 48000.0; }
+    int getCurrentBitDepth() override { return 32; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return 0; }
+    BigInteger getActiveInputChannels() const override { return BigInteger(1 << input); }
+    BigInteger getActiveOutputChannels() const override { return BigInteger(1 << output); }
+    bool isOpen() override { return true; }
+    bool isPlaying() override { return callback != nullptr; }
+    String getLastError() override { return {}; }
+    String open(const BigInteger&, const BigInteger&, double, int) override { return {}; }
+    void close() override { stop(); }
+    void start(AudioIODeviceCallback* receiver) override
+    {
+        callback = receiver;
+        callback->audioDeviceAboutToStart(this);
+    }
+    void stop() override
+    {
+        if (auto* receiver = std::exchange(callback, nullptr))
+            receiver->audioDeviceStopped();
+    }
+    std::array<float, 64> render(float signal)
+    {
+        std::array<float, 64> in, out;
+        in.fill(signal);
+        out.fill(-1.0f);
+        const float* inputs[] = {in.data()};
+        float* outputs[] = {out.data()};
+        callback->audioDeviceIOCallbackWithContext(inputs, 1, outputs, 1, static_cast<int>(in.size()), {});
+        return out;
+    }
+
+    int input = 0, output = 0;
+
+private:
+    AudioIODeviceCallback* callback = nullptr;
+};
+
+static void verifyDeviceChannelMaskChange(bool changeInput, bool bypass)
+{
+    auto host = std::make_unique<RealtimeHostProcessor>();
+    HostAudioPlayer player;
+    MaskDevice device;
+    player.setProcessor(host.get());
+    device.start(&player);
+    host->setGlobalBypassed(bypass);
+    const auto publish = [&](bool valid) {
+        auto snapshot = std::make_shared<ChainSnapshot>();
+        snapshot->inputChannels = snapshot->outputChannels = 1;
+        snapshot->graphMode = true;
+        snapshot->physicalChannels = {{device.input}, {device.output}};
+        snapshot->graph = lightHostModern::RoutingGraph::empty(2, 2);
+        snapshot->graph.edges = {{"wire", "audio-in", valid ? "audio-out" : "missing", device.input, device.output, 1, 1}};
+        host->publishSnapshot(snapshot);
+        require((snapshot->routing != nullptr) == valid, "Unexpected mask test graph compile result");
+    };
+    const auto expectSignal = [&](float signal, const char* message) {
+        const auto out = device.render(0.25f);
+        require(std::all_of(out.begin(), out.end(), [=](float sample) { return sample == signal; }), message);
+    };
+    const auto settle = [&] {
+        for (int block = 0; block < 12; ++block)
+            device.render(0.25f);
+    };
+
+    publish(true);
+    settle();
+    expectSignal(0.25f, "Original channel map did not pass signal");
+    device.stop();
+    if (changeInput) device.input = 1;
+    else device.output = 1;
+    device.start(&player);
+
+    for (int block = 0; block < 12; ++block)
+        expectSignal(0.0f, changeInput ? "Old graph passed signal after changing the active input"
+                                      : "Old graph passed signal after changing the active output");
+    publish(false);
+    expectSignal(0.0f, "Rejected channel map passed signal");
+    publish(true);
+    settle();
+    expectSignal(0.25f, "Replacement channel map did not pass signal");
+    device.stop();
+}
+
+static void verifyRejectedGlobalDelay(bool duringRefresh)
+{
+    constexpr int channels = 64, blockSize = 64;
+    constexpr double rate = 48000;
+    RealtimeHostProcessor host;
+    host.setPlayConfigDetails(channels, channels, rate, blockSize);
+    host.prepareToPlay(rate, blockSize);
+    const auto makeSlot = [](const String& id, int latency) {
+        auto plugin = std::make_unique<GainPlugin>(2);
+        plugin->setLatencySamples(latency);
+        auto slot = std::make_shared<PluginSlot>(PluginDescription{}, std::move(plugin));
+        slot->instanceId = id;
+        return slot;
+    };
+    const auto appendSlot = [](ChainSnapshot& snapshot, const std::shared_ptr<PluginSlot>& slot) {
+        snapshot.slots.push_back(slot);
+        lightHostModern::RouteNode node;
+        node.id = slot->instanceId; node.kind = "plugin"; node.inputs = node.outputs = 2;
+        snapshot.graph.nodes.push_back(node);
+        auto& output = snapshot.graph.edges.back();
+        output.to = node.id;
+        snapshot.graph.edges.push_back({"out-" + node.id, node.id, "audio-out", 0, 0, 2, 2});
+    };
+    const auto makeGraph = [channels, &makeSlot, &appendSlot](const String& id, int latency) {
+        auto snapshot = std::make_shared<ChainSnapshot>();
+        snapshot->graphMode = true;
+        snapshot->graph = lightHostModern::RoutingGraph::empty(channels, channels);
+        snapshot->graph.edges = {{"in", "audio-in", "audio-out", 0, 0, 2, 2}};
+        appendSlot(*snapshot, makeSlot(id, latency));
+        return snapshot;
+    };
+
+    const auto active = makeGraph("gain", 17);
+    const auto second = makeSlot("second", 0);
+    if (duringRefresh) appendSlot(*active, second);
+    const auto first = active->slots.front();
+    host.publishSnapshot(active);
+    const auto routing = active->routing;
+    require(routing && host.getLatencySamples() == 17, "Working latency graph failed to publish");
+    AudioBuffer<float> audio(channels, blockSize);
+    MidiBuffer midi;
+    const auto verifyAudio = [&](float expected) {
+        for (int block = 0; block < 8; ++block) {
+            audio.clear();
+            FloatVectorOperations::fill(audio.getWritePointer(0), .25f, blockSize);
+            host.processBlock(audio, midi);
+        }
+        require(std::abs(audio.getSample(0, blockSize - 1) - expected) < .0001f,
+                "Latency rejection silenced or changed the working audio route");
+    };
+    const float wetOutput = duringRefresh ? 1.f : .5f;
+    verifyAudio(wetOutput);
+    // 300,000 samples fit a stereo plugin delay and exceed the 64 MiB global delay budget at 64 channels.
+    constexpr int oversizedLatency = 300000;
+    const auto logs = delayRejectionLogs.load();
+    if (duringRefresh) {
+        first->processor->setLatencySamples(oversizedLatency / 2);
+        second->processor->setLatencySamples(oversizedLatency / 2);
+        host.refreshLatencies();
+        host.refreshLatencies();
+    } else {
+        const auto candidate = makeGraph("oversized", oversizedLatency);
+        appendSlot(*candidate, first);
+        bool rejected = false;
+        try { host.publishSnapshot(candidate); }
+        catch (const std::length_error&) { rejected = true; }
+        require(rejected, "Oversized graph unexpectedly published");
+    }
+    verifyAudio(wetOutput);
+    require(delayRejectionLogs.load() == logs + 1, "Global latency rejection was not reported exactly once");
+    if (duringRefresh) {
+        host.refreshLatencies(true);
+        require(delayRejectionLogs.load() == logs + 2, "Forced refresh did not retry the rejected requests");
+    }
+    require(host.getActiveSnapshot() == active && active->routing == routing && active->totalLatencySamples == 17
+                && first->getLatencySamples() == 17 && second->getLatencySamples() == 0 && host.getLatencySamples() == 17,
+            "Latency rejection changed the committed route or latency");
+    host.setGlobalBypassed(true);
+    verifyAudio(.25f);
+    audio.clear();
+    host.processBlock(audio, midi);
+    audio.clear();
+    audio.setSample(0, 0, 1.f);
+    host.processBlock(audio, midi);
+    for (int sample = 0; sample < blockSize; ++sample)
+        require(std::abs(audio.getSample(0, sample) - (sample == 17 ? 1.f : 0.f)) < .0001f,
+                "Latency rejection changed global bypass alignment");
+    host.setGlobalBypassed(false);
+    if (duringRefresh) {
+        // Only the first request changes. The second request should now fit.
+        first->processor->setLatencySamples(17);
+        host.refreshLatencies();
+        require(first->getLatencySamples() == 17 && second->getLatencySamples() == oversizedLatency / 2
+                    && host.getLatencySamples() == 17 + oversizedLatency / 2,
+                "Valid combination did not reconsider the previously rejected slot requests");
+        second->processor->setLatencySamples(14);
+        host.refreshLatencies();
+        require(second->getLatencySamples() == 14, "Valid retry did not update the slot delay");
+    } else {
+        const auto replacement = makeGraph("replacement", 31);
+        host.publishSnapshot(replacement);
+        require(host.getActiveSnapshot() == replacement, "Valid retry did not publish the new graph");
+    }
+    require(host.getLatencySamples() == 31, "Valid retry did not publish the new latency");
+    verifyAudio(wetOutput);
+    if (duringRefresh) {
+        first->processor->setLatencySamples(oversizedLatency / 2);
+        second->processor->setLatencySamples(oversizedLatency / 2);
+        host.refreshLatencies();
+        require(host.getLatencySamples() == 31, "Oversized latency changed the live host latency");
+        host.setPlayConfigDetails(2, 2, rate, blockSize);
+        host.prepareToPlay(rate, blockSize);
+        host.refreshLatencies();
+        require(host.getLatencySamples() == oversizedLatency,
+                "Successful format preparation did not reconsider latency against the new channel count");
+        audio.setSize(2, blockSize);
+        verifyAudio(wetOutput);
+    }
+}
+
 int main()
 {
     try
     {
         ScopedJuceInitialiser_GUI juce;
         require(installRealtimeAllocationAudit(), "Release CRT allocation interception was not installed");
+        verifyRejectedGlobalDelay(false);
+        verifyRejectedGlobalDelay(true);
+        for (const bool bypass : {false, true})
+            for (const bool changeInput : {true, false})
+                verifyDeviceChannelMaskChange(changeInput, bypass);
         verifyStartupRouting();
         verifyBusQueryLatency();
         for (bool throws : {true, false})
