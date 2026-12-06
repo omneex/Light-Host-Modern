@@ -343,7 +343,8 @@ namespace winrt::LightHostModernWinUI::implementation
         winrt::Windows::Foundation::IAsyncAction finishNormalCloseAsync();
         winrt::fire_and_forget refreshTelemetry();
         winrt::Windows::Foundation::IAsyncAction refreshSnapshot(bool fromCache = false, uint64_t deadline = 0);
-        winrt::Windows::Foundation::IAsyncOperation<bool> sendCommand(std::string command, bool chainPrepared = false);
+        winrt::Windows::Foundation::IAsyncOperation<bool> sendCommand(std::string command, bool chainPrepared = false,
+            std::string* commandResponse = nullptr);
         int taggedIndexOrSelected(winrt::Windows::Foundation::IInspectable const& sender, int selectedIndex) const;
         int selectedRunningPluginIndex();
         void updateRunningPluginActions();

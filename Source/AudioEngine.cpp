@@ -237,7 +237,8 @@ AudioEngine::~AudioEngine()
 	stopTimer(persistenceTimerId);
 
     // State capture must precede releaseResources as well as destruction.
-    if (!flushSession()) Logger::writeToLog("LightHostModern: final session remains pending: " + getSessionSaveStatus().error);
+    if (const auto result = flushSession(); !result)
+        Logger::writeToLog("LightHostModern: final session flush failed: " + result.error);
     if (sessionStore) sessionStore->shutdown();
 	flushPendingSaves();
 
@@ -887,21 +888,22 @@ void AudioEngine::savePluginStates(bool captureAll)
     capturePluginStates(captureAll ? StateCaptureMode::all : StateCaptureMode::pending);
 }
 
-void AudioEngine::capturePluginStates(StateCaptureMode mode)
+bool AudioEngine::capturePluginStates(StateCaptureMode mode)
 {
     const bool captureAll = mode == StateCaptureMode::all;
     const bool deferredOnly = mode == StateCaptureMode::deferredInProcess;
-    if (!instances.writable || sessionLoadSuppressed) return;
-    if (!captureAll && isolatedCaptureBarrier) return;
+    if (!instances.writable || sessionLoadSuppressed) return true;
+    if (!captureAll && isolatedCaptureBarrier) return true;
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
+    if (captureAll) stateCaptureFailures.clear();
     const auto snapshot = hostProcessor.getActiveSnapshot();
-    if (!snapshot) return;
+    if (!snapshot) return true;
     const auto generation = operatingGeneration;
     bool captured = false;
     bool newerStatePending = false;
     bool deferred = false;
     bool attempted = captureAll;
-    if (captureAll) stateCaptureFailures.clear();
+    bool captureComplete = true;
     for (const auto& slot : snapshot->slots)
     {
         if (!slot || !slot->processor) continue;
@@ -931,7 +933,9 @@ void AudioEngine::capturePluginStates(StateCaptureMode mode)
                 ticket = {found->second->requestCapture(isolatedCaptureBudget(id)), revision,
                     operatingGeneration, found->second, slot};
             }
-            if (!found->second->captureFinished(ticket.ticket)) { pendingStateCaptures.insert(id); continue; }
+            if (!found->second->captureFinished(ticket.ticket)) {
+                pendingStateCaptures.insert(id); captureComplete = false; continue;
+            }
             const auto result = found->second->captureResult();
             if (found->second->failure().isNotEmpty() || result.error.isNotEmpty() || result.ticket != ticket.ticket) {
                 stateCaptureFailures.add(id); pendingStateCaptures.insert(id); isolatedCaptures.erase(id); continue;
@@ -948,7 +952,7 @@ void AudioEngine::capturePluginStates(StateCaptureMode mode)
             isolatedCaptures.erase(id);
             if (state.getNumBytesAsUTF8() > available) { stateCaptureFailures.add(id); pendingStateCaptures.insert(id); continue; }
             instances.records[static_cast<size_t>(index)].lastValidState = state;
-            if (changed) { pendingStateCaptures.insert(id); newerStatePending = true; }
+            if (changed) { pendingStateCaptures.insert(id); newerStatePending = true; captureComplete = false; }
             else pendingStateCaptures.erase(id);
             captured = true;
             continue;
@@ -973,7 +977,7 @@ void AudioEngine::capturePluginStates(StateCaptureMode mode)
             slot->processor->getStateInformation(binary);
             captureMs = Time::getMillisecondCounterHiRes() - start;
         },remaining);
-        if (operatingGeneration != generation) return;
+        if (operatingGeneration != generation) return false;
         const auto current = instances.indexOf(id);
         if (current < 0) continue;
         if (captureMs >= 20.0)
@@ -1000,6 +1004,7 @@ void AudioEngine::capturePluginStates(StateCaptureMode mode)
     inProcessCaptureDeferred = deferred;
     if (attempted) ++chainVersion;
     if (captured) { if (isDiagnosticsEnabled()) ++pluginStateSaveCount; saveActivePluginList(); }
+    return captureComplete;
 }
 
 void AudioEngine::saveActivePluginList()
@@ -1075,12 +1080,25 @@ void AudioEngine::saveActivePluginChain(bool saveProcessorStates)
 	saveActivePluginList();
 }
 
-bool AudioEngine::flushSession()
+AudioEngine::SessionFlushResult AudioEngine::flushSession()
 {
-    savePluginStates();
+    if (!instances.writable)
+        return {instances.recoveryError.isNotEmpty() ? instances.recoveryError : "The session is read-only"};
+
+    const bool captureComplete = capturePluginStates(StateCaptureMode::all);
+    const bool captureFailed = !sessionLoadSuppressed && !stateCaptureFailures.isEmpty();
+    // Commit the recoverable session even if a plugin kept its last valid state.
     saveActivePluginList();
-    if (!instances.writable) return false;
-    return !sessionStore || sessionStore->flush();
+    if (sessionStore && !sessionStore->flush())
+    {
+        const auto error = sessionStore->status().error;
+        return {error.isNotEmpty() ? error : "The session could not be written"};
+    }
+    if (captureFailed)
+        return {"Some plugin settings could not be captured. The last valid plugin settings were preserved.", true};
+    if (!captureComplete)
+        return {"The latest plugin settings could not be captured. Try saving the session again.", true};
+    return {};
 }
 
 bool AudioEngine::prepareIsolatedStateCapture(bool start)

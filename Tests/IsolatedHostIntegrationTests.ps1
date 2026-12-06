@@ -27,7 +27,7 @@ function Wait-For($predicate,$description) {
     throw "Timed out: $description"
 }
 function Start-Host {
-    $script:hostProcess=Start-Process $HostExecutable -ArgumentList @("--test-profile=$name","--profile-root=`"$root`"") -WindowStyle Hidden -PassThru
+    $script:hostProcess=Start-Process $HostExecutable -ArgumentList @("--test-profile=$name","--profile-root=`"$root`"",'--no-audio') -WindowStyle Hidden -PassThru
     Wait-For {
         try { $v=Get-Content (Join-Path $directory 'profile.json') -Raw|ConvertFrom-Json
             if($v.pid -ne $script:hostProcess.Id){return $false}
@@ -55,6 +55,37 @@ try {
     Operating @{action='isolation';id=$id;enabled=$true}|Out-Null
     Wait-For { $p=(Read-State).activePlugins[0]; $p.isolated -and $p.loading -eq 'loaded' -and $p.worker.pid -gt 0 } 'isolated load'
     $originalWorkerPid=(Read-State).activePlugins[0].worker.pid
+    Change flush-session | Out-Null
+    $sessionFile = Join-Path $directory 'LightHostModern.settings.session.json'
+    [xml]$sessionXml = (Get-Content -LiteralPath $sessionFile -Raw | ConvertFrom-Json).sessionXml
+    $savedState = [string]$sessionXml.LIGHTHOSTSESSION.INSTANCE.STATE
+    $captureFiles = @(Get-ChildItem -LiteralPath (Join-Path $directory 'worker-runtime') -Recurse -File -Filter 'capture.bin')
+    if (!$savedState -or $captureFiles.Count -ne 1) { throw 'Baseline worker capture was not persisted.' }
+    $captureLock = [IO.File]::Open($captureFiles[0].FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        foreach ($command in @('flush-session', 'restart-host', 'quit-host')) {
+            $arguments = @()
+            if ($command -eq 'restart-host') { $arguments = @(@{uiPid=0; uiCreated='1'}) }
+            $accepted = Send-HostRequest -PipeName $script:info.pipe -Command $command -Arguments $arguments -Session $script:hostSession
+            $reply = Wait-HostOperation $script:info.pipe $accepted -TimeoutMs 45000
+            if ($reply.status -ne 'error' -or $reply.error.code -ne 'session_capture_failed') {
+                throw ('Expected capture failure for ' + $command + '. ' + ($reply | ConvertTo-Json -Depth 8 -Compress))
+            }
+            $failed = Read-State
+            if ($failed.hostSession -ne $script:hostSession -or $failed.activePlugins[0].worker.pid -ne $originalWorkerPid -or
+                $failed.activePlugins[0].worker.captureError -ne 'Cannot write captured state' -or
+                $failed.diagnostics.session.captureFailures -notcontains $id -or $failed.diagnostics.session.error) {
+                throw 'Completed capture failure did not preserve the host, worker, and capture diagnostics.'
+            }
+        }
+        [xml]$sessionXml = (Get-Content -LiteralPath $sessionFile -Raw | ConvertFrom-Json).sessionXml
+        if ([string]$sessionXml.LIGHTHOSTSESSION.INSTANCE.STATE -ne $savedState) { throw 'Failed capture replaced the last valid session state.' }
+    } finally {
+        $captureLock.Dispose()
+    }
+    Change flush-session | Out-Null
+    if ((Read-State).diagnostics.session.captureFailures.Count) { throw 'Successful retry kept the previous capture failure.' }
+
     Operating @{action='create';name='Isolated profile';includeAudio=$false}|Out-Null
     $profileId=(Read-State).operating.activeProfile
     $duplicated=Change duplicate-plugin @($id)

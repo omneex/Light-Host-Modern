@@ -72,7 +72,7 @@ namespace
     {
         const auto code = extractString(json, "code");
         if (code == "operating_error") return localization.translatedSource(hs(extractString(json, "message", "Command failed")));
-        if (code == "session_save_failed" || code == "session_read_only")
+        if (code == "session_capture_failed" || code == "session_save_failed" || code == "session_read_only")
             return localization.text("ipc.error." + code, hs(extractString(json, "message", "Session operation failed")).c_str());
         if (code == "configuration_superseded" || code == "audio_configuration_failed")
             return localization.text("ipc." + code, hs(extractString(json, "message", "Audio selection failed")).c_str());
@@ -1429,7 +1429,10 @@ namespace winrt::LightHostModernWinUI::implementation
                 if (command == "show-plugin-scan") { owner->ScanForPlugins_Click(nullptr, nullptr); co_return true; }
                 if(command.rfind("restart-host:",0)==0||command.rfind("factory-reset:",0)==0) {
                     auto reply=winrt::to_string(co_await owner->hostConnection->requestAsync(std::move(command)));
-                    if(lightHostModern::ui::extractString(reply,"status")!="ok")co_return false;
+                    if (extractString(reply, "status") != "ok") {
+                        if (!owner->windowClosing) owner->showNotification(ipcErrorText(reply, owner->localization).c_str());
+                        co_return false;
+                    }
                     owner->closeQuitsHost=false;co_await owner->finishNormalCloseAsync();co_return true;
                 }
                 co_return co_await owner->sendCommand(std::move(command),chainPrepared);
@@ -1476,7 +1479,10 @@ namespace winrt::LightHostModernWinUI::implementation
                     auto owner=weak.get();if(!owner||owner->windowClosing)co_return false;
                     if(command.rfind("restart-host:",0)==0||command.rfind("factory-reset:",0)==0) {
                         auto reply=winrt::to_string(co_await owner->hostConnection->requestAsync(std::move(command)));
-                        if(lightHostModern::ui::extractString(reply,"status")!="ok")co_return false;
+                        if (extractString(reply, "status") != "ok") {
+                            if (!owner->windowClosing) owner->showNotification(ipcErrorText(reply, owner->localization).c_str());
+                            co_return false;
+                        }
                         owner->closeQuitsHost=false;co_await owner->finishNormalCloseAsync();co_return true;
                     }
                     co_return co_await owner->sendCommand(std::move(command));
@@ -2864,7 +2870,10 @@ namespace winrt::LightHostModernWinUI::implementation
             if (windowClosing) co_return;
             CancelUpdateButton().IsEnabled(false);
             UpdateAvailableBodyText().Text(localization.text("update.preparing", L"Preparing the update..."));
-            if (!(co_await sendCommand("flush-session"))) throw lightHostModern::update::Error("session_save_failed");
+            std::string flushResponse;
+            if (!(co_await sendCommand("flush-session", false, &flushResponse)))
+                throw lightHostModern::update::Error(extractString(flushResponse, "code") == "session_capture_failed"
+                    ? "session_capture_failed" : "session_save_failed");
             if (windowClosing) co_return;
             co_await updateService->prepareUpdateAsync();
             if (windowClosing) { updateService->cancel(); co_return; }
@@ -2879,7 +2888,8 @@ namespace winrt::LightHostModernWinUI::implementation
             if(windowClosing)co_return;
             if(extractString(shutdown,"status")!="ok") {
                 updateService->abortUpdate();closeQuitsHost=previousCloseBehavior;
-                throw lightHostModern::update::Error("shutdown_failed");
+                throw lightHostModern::update::Error(extractString(shutdown, "code") == "session_capture_failed"
+                    ? "session_capture_failed" : "shutdown_failed");
             }
             co_await finishNormalCloseAsync();
             co_return;
@@ -4229,7 +4239,8 @@ namespace winrt::LightHostModernWinUI::implementation
         updateInstalledPluginActions();
     }
 
-    winrt::Windows::Foundation::IAsyncOperation<bool> MainWindow::sendCommand(std::string command,bool chainPrepared)
+    winrt::Windows::Foundation::IAsyncOperation<bool> MainWindow::sendCommand(std::string command, bool chainPrepared,
+        std::string* commandResponse)
     {
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto deadline=pendingNormalClose?normalCloseDeadline:GetTickCount64()+120000;
@@ -4317,6 +4328,7 @@ namespace winrt::LightHostModernWinUI::implementation
         }
         const auto now=GetTickCount64();if(now>=deadline)co_return false;
         const auto response = winrt::to_string(co_await hostConnection->requestAsync(command,static_cast<DWORD>((std::min)(deadline-now,static_cast<ULONGLONG>(120000)))));
+        if (commandResponse) *commandResponse = response;
         lastCommandResponse = response;
         if (windowClosing) co_return !response.empty();
         if (response.empty())

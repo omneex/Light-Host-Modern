@@ -516,8 +516,8 @@ void HostIpcServer::drainMutations()
     const auto json = pendingMutations.front();
     const auto request = lightHostModern::ipc::parseRequest(json);
     const auto action = request.command == "operating-command" ? request.args[0]["action"].toString() : String();
-    const bool capture = request.command == "flush-session" || request.command == "quit-host"
-        || request.command == "restart-host" || request.command == "duplicate-plugin"
+    const bool capture = request.command == "flush-session" || (request.command == "quit-host" && engine.isSessionWritable())
+        || request.command == "restart-host" || request.command == "factory-reset" || request.command == "duplicate-plugin"
         || action == "save" || action == "create" || action == "overwrite" || action == "isolation"
         || action == "activate" || action == "mode" || action == "duplicate" || action == "remove" || action == "batch"
         || action == "undo" || action == "redo" || action == "add" || action == "mixer-channels";
@@ -675,6 +675,9 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
         auto error = request; error.errorCode = code; error.errorMessage = message;
         return lightHostModern::ipc::errorResponse(error);
     };
+    const auto flushFailed = [&](const AudioEngine::SessionFlushResult& result) {
+        return fail(result.captureFailed ? "session_capture_failed" : "session_save_failed", result.error);
+    };
     if (command == "operating-command") {
         const auto error = engine.handleOperatingCommand(args[0]);
         return error.isEmpty() ? commandOk() : fail("operating_error", error);
@@ -695,7 +698,7 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
         const auto options = args[0];
         if(!options["uiPid"].isInt()&&!options["uiPid"].isInt64())return fail("invalid_arguments","Expected a UI process ID");
         if(!options["uiCreated"].isString()||options["uiCreated"].toString().getLargeIntValue()<=0)return fail("invalid_arguments","Expected the UI process creation time");
-        if (!engine.flushSession()) return fail("session_save_failed", "The session could not be saved. Restart later.");
+        if (const auto result = engine.flushSession(); !result) return flushFailed(result);
         const bool reset = command == "factory-reset";
         const auto settingsFile = getAppProperties().getUserSettings()->getFile();
         const auto marker = settingsFile.getSiblingFile(settingsFile.getFileName() + ".factory-reset");
@@ -1377,13 +1380,13 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
 
     if (command == "flush-session")
     {
-        if (!engine.flushSession()) return fail("session_save_failed", engine.getSessionSaveStatus().error.isNotEmpty()
-            ? engine.getSessionSaveStatus().error : engine.getSessionRecoveryError());
+        if (const auto result = engine.flushSession(); !result) return flushFailed(result);
         return commandOk();
     }
 	if (command == "quit-host")
 	{
-		if (engine.isSessionWritable() && !engine.flushSession()) return fail("session_save_failed", "The session could not be saved. The app remains open.");
+        if (engine.isSessionWritable())
+            if (const auto result = engine.flushSession(); !result) return flushFailed(result);
 		quitRequested.store(true);
 		if (!responseInFlight.load()) JUCEApplication::getInstance()->quit();
 		return commandOk();
