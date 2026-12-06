@@ -758,7 +758,18 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
             return fail("configuration_superseded", "The audio configuration changed; refresh before selecting again");
         const bool applied = command == "select-audio-device" ? engine.selectAudioDevice(selection)
             : engine.setPreferredAudioDevice(selection.backend, selection.setup.inputDeviceName, selection.setup.outputDeviceName, selection.expectedGeneration);
-        if (!applied) return fail("audio_configuration_failed", engine.getLastAudioConfigurationError());
+        if (!applied)
+        {
+            if (command != "select-audio-device")
+                return fail("audio_configuration_failed", engine.getLastAudioConfigurationError());
+
+            auto error = request;
+            error.errorCode = "audio_configuration_failed";
+            error.errorMessage = engine.getLastAudioConfigurationError();
+            auto response = lightHostModern::ipc::errorResponseObject(error);
+            response.getDynamicObject()->setProperty("audioSelection", engine.getAudioSelectionState());
+            return JSON::toString(response, true);
+        }
         auto* result = new DynamicObject;
         result->setProperty("status", "ok"); result->setProperty("audioSelection", engine.getAudioSelectionState());
         return JSON::toString(var(result), true);

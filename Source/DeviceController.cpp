@@ -6,6 +6,17 @@ void lightHostModernLog(const String& message);
 
 namespace
 {
+    void readEffectiveSetup(AudioDeviceManager& manager, AudioIODevice& device,
+                            AudioDeviceManager::AudioDeviceSetup& setup)
+    {
+        manager.getAudioDeviceSetup(setup);
+        setup.sampleRate = device.getCurrentSampleRate();
+        setup.bufferSize = device.getCurrentBufferSizeSamples();
+        setup.inputChannels = device.getActiveInputChannels();
+        setup.outputChannels = device.getActiveOutputChannels();
+        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
+    }
+
 	String audioChannelStateKey(const String& backendName, const String& inputDeviceName, const String& outputDeviceName)
 	{
 		const String identity = backendName.trim() + "|" + inputDeviceName.trim() + "|" + outputDeviceName.trim();
@@ -250,16 +261,11 @@ var DeviceController::selectionState() const
     AudioDeviceManager::AudioDeviceSetup current;
     auto* device = deviceManager.getCurrentAudioDevice();
     const bool available = device && device->isOpen();
-    if (available)
-    {
-        deviceManager.getAudioDeviceSetup(current);
-        current.sampleRate = device->getCurrentSampleRate(); current.bufferSize = device->getCurrentBufferSizeSamples();
-        current.inputChannels = device->getActiveInputChannels(); current.outputChannels = device->getActiveOutputChannels();
-        current.useDefaultInputChannels = current.useDefaultOutputChannels = false;
-    }
+    if (available) readEffectiveSetup(deviceManager, *device, current);
     result->setProperty("effective", lightHostModern::audioSelection::setupJson(available ? device->getTypeName() : String(), current));
     const bool attempted = attemptedGeneration == generation && attemptedBackend.isNotEmpty();
     result->setProperty("attempted", attempted ? lightHostModern::audioSelection::setupJson(attemptedBackend, attemptedSetup) : var());
+    result->setProperty("attemptedEffective", attempted ? attemptedEffective : var());
     result->setProperty("editable", available ? lightHostModern::audioSelection::setupJson(device->getTypeName(), current)
         : lightHostModern::audioSelection::setupJson(attempted ? attemptedBackend : configuredBackend, attempted ? attemptedSetup : configuredSetup));
     result->setProperty("driverAvailable", available); result->setProperty("error", lastAudioConfigurationError);
@@ -337,12 +343,15 @@ bool DeviceController::selectConfiguration(const AudioDeviceSelection& request)
     { lastAudioConfigurationError = "Audio device is blocked by settings"; return false; }
     ScopedValueSetter<bool> manual(manualAudioSelectionInProgress, true);
     AudioDeviceManager::AudioDeviceSetup previous;
-    deviceManager.getAudioDeviceSetup(previous);
-    const auto* previousDevice = deviceManager.getCurrentAudioDevice();
-    const auto previousBackend = previousDevice ? previousDevice->getTypeName() : String();
+    auto* previousDevice = deviceManager.getCurrentAudioDevice();
+    const bool previousOpen = previousDevice && previousDevice->isOpen();
+    const bool previousPlaying = previousOpen && previousDevice->isPlaying();
+    const auto previousBackend = previousOpen ? previousDevice->getTypeName() : String();
+    if (previousOpen) readEffectiveSetup(deviceManager, *previousDevice, previous);
     const auto previousTarget = configuredSetup; const auto previousTargetBackend = configuredBackend;
     invalidateConfiguration(); const auto selectedGeneration = generation;
     attemptedGeneration = generation; attemptedBackend = request.backend; attemptedSetup = request.setup;
+    attemptedEffective = var();
     lastAudioConfigurationError.clear();
     const bool none = request.setup.inputDeviceName.isEmpty() && request.setup.outputDeviceName.isEmpty();
     if (!none)
@@ -377,14 +386,48 @@ bool DeviceController::selectConfiguration(const AudioDeviceSelection& request)
     applySavedAudioChannelState(saved, request.backend, desired.inputDeviceName, desired.outputDeviceName);
     if (desired.useDefaultInputChannels) { desired.inputChannels = saved.inputChannels; desired.useDefaultInputChannels = saved.useDefaultInputChannels; }
     if (desired.useDefaultOutputChannels) { desired.outputChannels = saved.outputChannels; desired.useDefaultOutputChannels = saved.useDefaultOutputChannels; }
-    const auto error = apply(deviceManager, request.backend, desired);
+    auto error = apply(deviceManager, request.backend, desired);
     if (selectedGeneration != generation) return false;
+    if (error.isEmpty())
+    {
+        // apply() has already confirmed that this is the requested open device.
+        auto& device = *deviceManager.getCurrentAudioDevice();
+        AudioDeviceManager::AudioDeviceSetup observed;
+        readEffectiveSetup(deviceManager, device, observed);
+        const bool playing = device.isPlaying();
+        const auto& requested = request.setup;
+        StringArray differences;
+        if (requested.sampleRate > 0 && requested.sampleRate != observed.sampleRate) differences.add("sample rate");
+        if (requested.bufferSize > 0 && requested.bufferSize != observed.bufferSize) differences.add("buffer size");
+        if (!requested.useDefaultInputChannels && requested.inputChannels != observed.inputChannels) differences.add("input channel mask");
+        if (!requested.useDefaultOutputChannels && requested.outputChannels != observed.outputChannels) differences.add("output channel mask");
+
+        if (!playing) error = "The audio device opened but did not start streaming";
+        if (!differences.isEmpty())
+        {
+            if (error.isNotEmpty()) error += ". ";
+            error += "The driver did not apply the requested " + differences.joinIntoString(", ");
+        }
+        if (error.isNotEmpty())
+        {
+            attemptedEffective = lightHostModern::audioSelection::setupJson(device.getTypeName(), observed);
+            attemptedEffective.getDynamicObject()->setProperty("processingAvailable", playing);
+        }
+    }
     if (error.isNotEmpty())
     {
+        bool restored = false;
         if (previousBackend.isNotEmpty() && isAudioDeviceChoiceAllowed(previousBackend, previous.inputDeviceName, previous.outputDeviceName))
-            (void) apply(deviceManager, previousBackend, previous);
-        else deviceManager.closeAudioDevice();
-        if (selectedGeneration == generation) { configuredSetup = previousTarget; configuredBackend = previousTargetBackend; lastAudioConfigurationError = error; }
+            restored = apply(deviceManager, previousBackend, previous).isEmpty();
+        if (selectedGeneration != generation) return false;
+        if (!restored)
+            deviceManager.closeAudioDevice();
+        else if (!previousPlaying)
+        {
+            auto* device = deviceManager.getCurrentAudioDevice();
+            if (device->isPlaying()) device->stop();
+        }
+        configuredSetup = previousTarget; configuredBackend = previousTargetBackend; lastAudioConfigurationError = error;
         return false;
     }
     saveAudioDeviceState(); rememberManualSelectedAudioDevice();

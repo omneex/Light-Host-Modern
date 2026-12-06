@@ -68,7 +68,7 @@ inline Request parseRequest(const juce::String& json)
     return request;
 }
 
-inline juce::String errorResponse(const Request& request)
+inline juce::var errorResponseObject(const Request& request)
 {
     auto error = new juce::DynamicObject();
     error->setProperty("code", request.errorCode);
@@ -79,6 +79,11 @@ inline juce::String errorResponse(const Request& request)
     response->setProperty("status", "error");
     response->setProperty("message", request.errorMessage);
     response->setProperty("error", juce::var(error));
-    return juce::JSON::toString(juce::var(response), true);
+    return juce::var(response);
+}
+
+inline juce::String errorResponse(const Request& request)
+{
+    return juce::JSON::toString(errorResponseObject(request), true);
 }
 }
