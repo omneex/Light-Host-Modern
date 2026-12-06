@@ -245,7 +245,11 @@ void IconMenu::performTrayAction(const lightHostModern::TrayAction& action)
 	{
         Component::SafePointer<IconMenu> safeThis(this);
         ipcServer->requestLocal("quit-host", {}, [safeThis](const var& result) {
-            if (safeThis && result["status"].toString() != "ok") safeThis->showTrayError("The session could not be saved. The app remains open.");
+            if (safeThis && result["status"].toString() != "ok")
+            {
+                const auto message = result["error"]["message"].toString();
+                safeThis->showTrayError(message.isNotEmpty() ? message : "The session could not be saved. The app remains open.");
+            }
         });
 		return;
 	}

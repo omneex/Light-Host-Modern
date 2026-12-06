@@ -51,7 +51,13 @@ public:
 	lightHostModern::SessionSaveStatus getSessionSaveStatus() const { return sessionStore ? sessionStore->status() : lightHostModern::SessionSaveStatus{}; }
 	const StringArray& getStateCaptureFailures() const { return stateCaptureFailures; }
 	bool isSessionWritable() const { return instances.writable && !sessionLoadSuppressed; }
-	bool flushSession();
+    struct SessionFlushResult
+    {
+        String error;
+        bool captureFailed = false;
+        explicit operator bool() const { return error.isEmpty(); }
+    };
+    SessionFlushResult flushSession();
     bool prepareIsolatedStateCapture(bool start);
     void finishIsolatedStateCapture() { isolatedCaptureBarrier = false; }
     juce::var isolatedPluginDiagnostics(const PluginInstanceId&) const;
@@ -170,7 +176,7 @@ public:
 
 private:
     enum class StateCaptureMode { all, pending, deferredInProcess };
-    void capturePluginStates(StateCaptureMode mode);
+    bool capturePluginStates(StateCaptureMode mode);
     void pollIsolatedPlugins();
     size_t isolatedCaptureBudget(const PluginInstanceId&) const;
     std::map<PluginInstanceId, std::shared_ptr<lightHostModern::IsolatedPluginSession>> isolatedPlugins;
