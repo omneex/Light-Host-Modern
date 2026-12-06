@@ -710,11 +710,11 @@ void AudioEngine::loadActivePlugins()
     synchronizeGraph(*snapshot);
     {
         RealtimeHostProcessor::ScopedSuspension suspension(hostProcessor);
+        hostProcessor.publishSnapshot(snapshot);
         if (previous)
             for (const auto& old : previous->slots)
                 if (old && std::find(snapshot->slots.begin(), snapshot->slots.end(), old) == snapshot->slots.end())
                     PluginWindow::closeCurrentlyOpenWindowsFor(*old->processor);
-        hostProcessor.publishSnapshot(std::move(snapshot));
     }
     ++chainVersion;
     clearLightHostModernCrashContext();

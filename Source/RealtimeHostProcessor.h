@@ -41,7 +41,6 @@ struct PluginSlot : private AudioProcessorListener
 	void processBypass(AudioBuffer<float>& buffer);
 	void captureDry(const AudioBuffer<float>& buffer);
 	void mixDry(AudioBuffer<float>& buffer, bool useDry);
-	bool refreshLatency();
 	int getLatencySamples() const noexcept { return latencySamples; }
     size_t dryBytes() const noexcept { return dryDelay.allocatedSamples() * sizeof(float); }
 	bool hasPendingLatency() const noexcept { return !processDisabled.load() && (latencyPlanDirty || requestedLatency.load() != latencySamples); }
@@ -78,6 +77,8 @@ struct PluginSlot : private AudioProcessorListener
 	int preparedChannels = 0;
 
 private:
+    friend class RealtimeHostProcessor;
+    bool isPreparedFor(double rate, int block) const noexcept;
 	void markStateDirty() noexcept { stateRevision.fetch_add(1); stateDirty.store(true, std::memory_order_relaxed); }
 	void audioProcessorParameterChanged(AudioProcessor*, int, float) override { markStateDirty(); }
 	void audioProcessorChanged(AudioProcessor* source, const ChangeDetails& details) override
@@ -225,6 +226,7 @@ private:
 	mutable std::shared_ptr<ChainSnapshot> activeSnapshot;
 	std::atomic<ChainSnapshot*> realtimeSnapshot { nullptr };
 	std::vector<std::shared_ptr<ChainSnapshot>> retiredSnapshots;
+	std::vector<std::pair<PluginSlot*, int>> rejectedLatencyPlan;
 	std::atomic<uint64> processFailureCount { 0 };
 	std::atomic<uint64> midiOverflowCount { 0 };
 	std::atomic<uint64> processedBlocks { 0 }, processedSamples { 0 }, inputMidiEvents { 0 }, outputMidiEvents { 0 };
