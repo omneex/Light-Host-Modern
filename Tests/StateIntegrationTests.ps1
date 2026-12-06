@@ -21,7 +21,7 @@ function Start-EventRead($manifest) {
     $script:read = $eventPipe.ReadAsync($buffer, 0, $buffer.Length)
 }
 try {
-    $process = Start-Process -FilePath $HostExecutable -ArgumentList @("--test-profile=$name", ('--profile-root="'+$root+'"')) -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $HostExecutable -ArgumentList @("--test-profile=$name", ('--profile-root="'+$root+'"'), '--no-audio') -WindowStyle Hidden -PassThru
     $metadata = Join-Path $directory 'profile.json'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while (!(Test-Path -LiteralPath $metadata)) {
@@ -61,6 +61,25 @@ try {
     if ($wrong.error.code -ne 'host_restarted') { throw 'Old event session accepted.' }
     $future = Send-HostRequest -PipeName ($info.pipe + '-events') -Command 'events' -Arguments @(@{hostSession=$latest.hostSession; afterSequence=999999; waitMs=0})
     if (!$future.resyncRequired) { throw 'Future cursor did not require a snapshot.' }
+
+    $audio = (Send-HostRequest -PipeName $info.pipe -Command 'snapshot').audioSelection
+    $selection = @{
+        backend = 'Unavailable test backend ' + [guid]::NewGuid().ToString('N')
+        input = 'Missing input'; output = 'Missing output'; inputMask = '0'; outputMask = '0'
+        defaultInputChannels = $true; defaultOutputChannels = $true; sampleRate = 0; bufferSize = 0
+        expectedGeneration = [string]$audio.generation
+    }
+    $accepted = Send-HostRequest -PipeName $info.pipe -Command 'select-audio-device' -Arguments @($selection) -Session $latest.hostSession
+    if ($accepted.status -ne 'operation') { throw 'Named device selection did not enter the operation queue.' }
+    $rejected = Wait-HostOperation -PipeName $info.pipe -Accepted $accepted
+    if ($rejected.status -ne 'error' -or $rejected.error.code -ne 'audio_configuration_failed' -or
+        $rejected.error.message -ne $rejected.audioSelection.error -or $rejected.audioSelection.driverAvailable -or
+        $rejected.audioSelection.attempted.backend -ne $selection.backend -or
+        $rejected.audioSelection.attempted.input -ne $selection.input -or $null -ne $rejected.audioSelection.attemptedEffective) {
+        throw ('Rejected device selection did not report its audio state: ' + ($rejected | ConvertTo-Json -Depth 8 -Compress))
+    }
+
+    $latest = Send-HostRequest -PipeName $info.pipe -Command 'snapshot-manifest'
     Start-EventRead $latest
     Send-HostRequest -PipeName $info.pipe -Command 'quit-host' -Session $manifest.hostSession | Out-Null
     if (!$process.WaitForExit(3000)) { throw 'Pending event read prevented shutdown.' }

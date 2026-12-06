@@ -636,7 +636,10 @@ String HostIpcServer::processRequest(const String& json)
         request.errorMessage = response["error"]["message"].toString();
         if (request.errorMessage.isEmpty()) request.errorMessage = response["message"].toString();
         if (request.errorMessage.isEmpty()) request.errorMessage = "Host command failed";
-        return withEnvelope(lightHostModern::ipc::errorResponse(request), request.id);
+        auto error = lightHostModern::ipc::errorResponseObject(request);
+        if (request.command == "select-audio-device" && response["audioSelection"].isObject())
+            error.getDynamicObject()->setProperty("audioSelection", response["audioSelection"]);
+        return withEnvelope(JSON::toString(error, true), request.id);
     }
     const auto serialized = withEnvelope(JSON::toString(response, true), request.id);
     if (serialized.getNumBytesAsUTF8() > lightHostModern::ipc::maxMessageBytes)
@@ -758,7 +761,18 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
             return fail("configuration_superseded", "The audio configuration changed; refresh before selecting again");
         const bool applied = command == "select-audio-device" ? engine.selectAudioDevice(selection)
             : engine.setPreferredAudioDevice(selection.backend, selection.setup.inputDeviceName, selection.setup.outputDeviceName, selection.expectedGeneration);
-        if (!applied) return fail("audio_configuration_failed", engine.getLastAudioConfigurationError());
+        if (!applied)
+        {
+            if (command != "select-audio-device")
+                return fail("audio_configuration_failed", engine.getLastAudioConfigurationError());
+
+            auto error = request;
+            error.errorCode = "audio_configuration_failed";
+            error.errorMessage = engine.getLastAudioConfigurationError();
+            auto response = lightHostModern::ipc::errorResponseObject(error);
+            response.getDynamicObject()->setProperty("audioSelection", engine.getAudioSelectionState());
+            return JSON::toString(response, true);
+        }
         auto* result = new DynamicObject;
         result->setProperty("status", "ok"); result->setProperty("audioSelection", engine.getAudioSelectionState());
         return JSON::toString(var(result), true);

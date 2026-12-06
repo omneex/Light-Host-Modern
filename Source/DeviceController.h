@@ -99,6 +99,7 @@ private:
     String openingBackend, openingInput, openingOutput;
     String attemptedBackend;
     uint64 attemptedGeneration = 0;
+    var attemptedEffective;
     String inventory;
     AudioDeviceManager::AudioDeviceSetup configuredSetup, effectiveSetup, attemptedSetup;
 };

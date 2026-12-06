@@ -7,11 +7,14 @@ void lightHostModernLog(const juce::String&) {}
 
 namespace
 {
+enum class SelectionFault { none, stopped, rate, buffer, inputMask, outputMask };
+
 struct Hardware
 {
     StringArray names{"A", "B"};
     int creations = 0, opens = 0, scans = 0;
     bool fail = false;
+    SelectionFault fault = SelectionFault::none;
     std::function<void()> opening;
 };
 class Device final : public AudioIODevice
@@ -27,13 +30,22 @@ public:
     {
         ++hardware.opens;
         input = in; output = out; sampleRate = rate; blockSize = block;
+        const auto fault = selectionFault();
+        if (fault == SelectionFault::rate) sampleRate = 44100;
+        if (fault == SelectionFault::buffer) blockSize = 1024;
+        if (fault == SelectionFault::inputMask) input = BigInteger(1);
+        if (fault == SelectionFault::outputMask) output = BigInteger(2);
         if (hardware.opening) { auto action = std::move(hardware.opening); action(); }
         opened = !hardware.fail;
         return opened ? String{} : "Simulated driver failure";
     }
     void close() override { opened = false; playing = false; }
     bool isOpen() override { return opened; }
-    void start(AudioIODeviceCallback* callback) override { playing = opened; if (callback) callback->audioDeviceAboutToStart(this); }
+    void start(AudioIODeviceCallback* callback) override
+    {
+        playing = opened && selectionFault() != SelectionFault::stopped;
+        if (playing && callback) callback->audioDeviceAboutToStart(this);
+    }
     void stop() override { playing = false; }
     bool isPlaying() override { return playing; }
     String getLastError() override { return {}; }
@@ -45,6 +57,7 @@ public:
     int getOutputLatencyInSamples() override { return 16; }
     int getInputLatencyInSamples() override { return 8; }
 private:
+    SelectionFault selectionFault() const { return getName() == "B" ? hardware.fault : SelectionFault::none; }
     Hardware& hardware;
     bool opened = false, playing = false;
     double sampleRate = 48000;
@@ -260,6 +273,85 @@ int main()
         require(scenario.controller.selectConfiguration(selected), "Saved device pair could not be reopened");
         const auto restored = scenario.controller.selectionState();
         require(restored["effective"]["inputMask"].toString() == "100" && restored["effective"]["outputMask"].toString() == "1010", "Default selection lost the saved channel masks");
+    });
+    tests.run("a stopped or substituted named selection reports the attempt and restores playback", [] {
+        struct Case
+        {
+            SelectionFault fault;
+            const char* message;
+            const char* property;
+            var observed;
+        };
+        const Case cases[] = {
+            {SelectionFault::stopped, "did not start", "processingAvailable", false},
+            {SelectionFault::rate, "sample rate", "sampleRate", 44100.0},
+            {SelectionFault::buffer, "buffer size", "bufferSize", 1024},
+            {SelectionFault::inputMask, "input channel mask", "inputMask", "1"},
+            {SelectionFault::outputMask, "output channel mask", "outputMask", "10"}
+        };
+        for (const auto& test : cases)
+        {
+            Scenario scenario("disabled"); scenario.controller.start(false, true);
+            AudioDeviceSelection request;
+            request.backend = "Simulated";
+            request.setup.inputDeviceName = request.setup.outputDeviceName = "A";
+            request.setup.sampleRate = 48000; request.setup.bufferSize = 256;
+            request.setup.useDefaultInputChannels = request.setup.useDefaultOutputChannels = false;
+            request.setup.inputChannels = request.setup.outputChannels = BigInteger(3);
+            request.expectedGeneration = scenario.controller.getGeneration();
+            require(scenario.controller.selectConfiguration(request), "Could not establish the previous working selection");
+            const auto before = scenario.controller.selectionState();
+            const auto saved = scenario.settings.getValue("audioDeviceState");
+
+            scenario.manager.hardware.fault = test.fault;
+            request.setup.inputDeviceName = request.setup.outputDeviceName = "B";
+            request.setup.sampleRate = 96000; request.setup.bufferSize = 64;
+            request.setup.inputChannels = BigInteger(4); request.setup.outputChannels = BigInteger(10);
+            request.expectedGeneration = scenario.controller.getGeneration();
+            require(!scenario.controller.selectConfiguration(request), "Named selection accepted an explicit substitution or a stopped stream");
+            const auto after = scenario.controller.selectionState();
+            const auto observed = after["attemptedEffective"];
+            require(after["error"].toString().contains(test.message) && observed[test.property] == test.observed,
+                "The failed selection lost the driver's observed state");
+            require(observed["input"].toString() == "B" && after["attempted"]["input"].toString() == "B"
+                && after["attempted"]["inputMask"].toString() == "100", "The attempt lost its requested or observed configuration");
+            require(JSON::toString(after["configured"]) == JSON::toString(before["configured"])
+                && JSON::toString(after["effective"]) == JSON::toString(before["effective"])
+                && static_cast<bool>(after["processingAvailable"]), "Rejection did not restore the previous working stream");
+            require(scenario.settings.getValue("audioDeviceState") == saved
+                && scenario.settings.getValue("audioPersistenceLastInputDevice") == "A"
+                && scenario.settings.getValue("audioPersistenceCustomOutputDevice") == "A", "Rejection changed saved preferences");
+            scenario.controller.invalidateConfiguration();
+            require(scenario.controller.selectionState()["attemptedEffective"].isVoid(), "Outdated observations survived a generation change");
+        }
+    });
+    tests.run("named selection accepts driver choices for requested defaults", [] {
+        for (const auto fault : { SelectionFault::rate, SelectionFault::buffer, SelectionFault::inputMask, SelectionFault::outputMask })
+        {
+            Scenario scenario("disabled"); scenario.controller.start(false, true);
+            AudioDeviceSelection request;
+            request.backend = "Simulated";
+            request.setup.inputDeviceName = request.setup.outputDeviceName = "B";
+            request.setup.sampleRate = 96000; request.setup.bufferSize = 64;
+            request.setup.useDefaultInputChannels = request.setup.useDefaultOutputChannels = false;
+            request.setup.inputChannels = request.setup.outputChannels = BigInteger(3);
+            request.expectedGeneration = scenario.controller.getGeneration();
+            require(scenario.controller.selectConfiguration(request), "Could not establish saved channel masks for the selected pair");
+
+            scenario.manager.hardware.fault = fault;
+            request.setup.sampleRate = 0; request.setup.bufferSize = 0;
+            request.setup.useDefaultInputChannels = request.setup.useDefaultOutputChannels = true;
+            request.expectedGeneration = scenario.controller.getGeneration();
+            require(scenario.controller.selectConfiguration(request), "Named selection rejected a driver-chosen default");
+            const auto result = scenario.controller.selectionState();
+            const auto effective = result["effective"];
+            if (fault == SelectionFault::rate) require(static_cast<double>(effective["sampleRate"]) == 44100, "Driver's sample rate was not reported");
+            if (fault == SelectionFault::buffer) require(static_cast<int>(effective["bufferSize"]) == 1024, "Driver's buffer size was not reported");
+            if (fault == SelectionFault::inputMask) require(effective["inputMask"].toString() == "1", "Driver's input mask was not reported");
+            if (fault == SelectionFault::outputMask) require(effective["outputMask"].toString() == "10", "Driver's output mask was not reported");
+            require(static_cast<bool>(result["processingAvailable"]) && result["error"].toString().isEmpty()
+                && result["attemptedEffective"].isVoid(), "Default selection did not report success");
+        }
     });
     tests.run("named options and preferred draft commits never open a driver", [] {
         Scenario scenario("custom"); scenario.controller.start(false, true);
