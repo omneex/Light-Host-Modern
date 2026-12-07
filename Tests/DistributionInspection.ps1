@@ -115,7 +115,7 @@ finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($instal
 Assert-Distribution ($package.ProductVersion -ceq $version -and $package.Manufacturer -ceq $Publisher -and
     $package.files.Count -eq $payloadFiles.Count) 'MSI version, publisher or file count is incorrect.'
 Invoke-DistributionMsi @('/a', ('"' + $msiPath + '"'), ('TARGETDIR="' + $admin + '"')) (Join-Path $work 'msi-admin.log')
-$msiPayload = Join-Path $admin 'omneex/LightHostModern'
+$msiPayload = Join-Path $admin 'PFiles64/omneex/LightHostModern'
 Assert-DistributionInventory $payloadFiles @(Get-DistributionTree $msiPayload)
 foreach ($file in $runtimePrograms) { Assert-CandidateSignature (Join-Path $msiPayload $file) }
 
