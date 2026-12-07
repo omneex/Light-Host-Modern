@@ -50,11 +50,15 @@
     <Error Condition="!Exists('$(TargetPath)') or !Exists('$(OutDir)Microsoft.WindowsAppRuntime.dll') or !Exists('$(OutDir)Microsoft.UI.Xaml.dll') or !Exists('$(OutDir)resources.pri') or !Exists('$(OutDir)MainWindow.xbf')"
            Text="Build the self-contained WinUI solution before invoking StageRuntime." />
     <ItemGroup>
+      <_WinUISdkAssets Include="$(OutDir)Microsoft.UI.Xaml\Assets\map.html;$(OutDir)Microsoft.UI.Xaml\Assets\NoiseAsset_256X256_PNG.png" />
       <_WinUIAssets Include="$(OutDir)Assets\**\*.png;$(OutDir)Assets\**\*.ico" />
       <_WinUILocales Include="$(OutDir)Locales\*.json" />
       <_WinUIRuntime Include="$(OutDir)$(TargetFileName);$(OutDir)RestartAgent.exe;$(OutDir)**\*.dll;$(OutDir)**\*.pri;$(OutDir)**\*.xbf;$(OutDir)**\*.mui"
                      Exclude="$(IntDir)**\*;$(OutDir)AppX\**\*" />
     </ItemGroup>
+    <Copy SourceFiles="@(_WinUISdkAssets)"
+          DestinationFolder="$(_WinUIStage)Microsoft.UI.Xaml\Assets"
+          SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(_WinUIAssets)"
           DestinationFiles="@(_WinUIAssets->'$(_WinUIStage)Assets\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
