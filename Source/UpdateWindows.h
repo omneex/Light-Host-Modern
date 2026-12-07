@@ -1,6 +1,7 @@
 #pragma once
 #include "UpdateContract.h"
 #include "LightHostVersion.h"
+#include "ProductIdentity.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -100,40 +101,29 @@ struct InternetHandle
     HINTERNET value = nullptr;
     ~InternetHandle() { if (value) WinHttpCloseHandle(value); }
 };
-class HttpInput final : public Input
+class ReleaseMetadataInput final : public Input
 {
     InternetHandle session, connection, request;
 public:
-    explicit HttpInput(const std::wstring& url, uint64_t expectedBytes = 0)
+    ReleaseMetadataInput()
     {
-        URL_COMPONENTS parts{sizeof(parts)};
-        parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
-        windowsCheck(WinHttpCrackUrl(url.c_str(), 0, 0, &parts), "network_failed");
-        require(parts.nScheme == INTERNET_SCHEME_HTTPS && parts.nPort == INTERNET_DEFAULT_HTTPS_PORT, "artifact_mismatch");
-        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-        const std::wstring route = std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength)
-            + std::wstring(parts.lpszExtraInfo ? parts.lpszExtraInfo : L"", parts.dwExtraInfoLength);
         session.value = WinHttpOpen(L"LightHostModern/" LIGHTHOST_VERSION_WIDE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
         windowsCheck(session.value != nullptr, "network_failed");
         windowsCheck(WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000), "network_failed");
-        connection.value = WinHttpConnect(session.value, host.c_str(), parts.nPort, 0);
+        connection.value = WinHttpConnect(session.value, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
         windowsCheck(connection.value != nullptr, "network_failed");
-        request.value = WinHttpOpenRequest(connection.value, L"GET", route.c_str(), nullptr, nullptr, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        request.value = WinHttpOpenRequest(connection.value, L"GET", identity::latestReleaseApiPath,
+            nullptr, nullptr, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
         windowsCheck(request.value != nullptr, "network_failed");
-        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         windowsCheck(WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)), "network_failed");
-        windowsCheck(WinHttpSendRequest(request.value, L"Accept: application/octet-stream\r\nAccept-Encoding: identity\r\n", DWORD(-1), nullptr, 0, 0, 0)
+        windowsCheck(WinHttpSendRequest(request.value,
+            L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n", DWORD(-1), nullptr, 0, 0, 0)
             && WinHttpReceiveResponse(request.value, nullptr), "network_failed");
         DWORD status = 0, length = sizeof(status);
-        windowsCheck(WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &length, nullptr), "network_failed");
+        windowsCheck(WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            nullptr, &status, &length, nullptr), "network_failed");
         require(status == 200, "network_failed");
-        wchar_t contentLength[32]{}; length = sizeof(contentLength);
-        if (expectedBytes && WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, contentLength, &length, nullptr))
-        {
-            wchar_t* end = nullptr;
-            const auto size = wcstoull(contentLength, &end, 10);
-            require(end && !*end && size == expectedBytes, "size_mismatch");
-        }
     }
     size_t read(void* buffer, size_t capacity) override
     { DWORD count = 0; windowsCheck(WinHttpReadData(request.value, buffer, static_cast<DWORD>(capacity), &count), "network_failed"); return count; }
@@ -146,8 +136,8 @@ inline std::wstring fileDigest(const std::filesystem::path& path)
     return digest.finish();
 }
 // Own one operation's two fixed filenames. No recursive cleanup or shared temp names.
-inline std::filesystem::path download(const Artifact& artifact, const std::filesystem::path& operation,
-    const std::atomic<bool>& cancelled, const ProgressCallback& progress = {}, Input* injectedInput = nullptr)
+inline std::filesystem::path download(Input& source, const Artifact& artifact, const std::filesystem::path& operation,
+    const std::atomic<bool>& cancelled, const ProgressCallback& progress = {})
 {
     artifact.validate(); checkCancelled(cancelled);
     const auto partial = operation / (artifact.name + L".partial"), final = operation / artifact.name;
@@ -155,11 +145,8 @@ inline std::filesystem::path download(const Artifact& artifact, const std::files
     try
     {
         {
-            std::unique_ptr<Input> network;
-            if (!injectedInput) network = std::make_unique<HttpInput>(artifact.url, artifact.bytes);
-            checkCancelled(cancelled);
             FileOutput output(partial); Sha256 digest;
-            transfer(injectedInput ? *injectedInput : *network, output, digest, artifact, cancelled, progress);
+            transfer(source, output, digest, artifact, cancelled, progress);
         }
         checkCancelled(cancelled);
         windowsCheck(MoveFileExW(extendedFilePath(partial).c_str(), extendedFilePath(final).c_str(), MOVEFILE_WRITE_THROUGH), "storage_failed");

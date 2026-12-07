@@ -112,7 +112,7 @@ public:
             || (profile.test && std::filesystem::is_regular_file(testMetadata));
         if (fixture) source = std::make_unique<update::FileInput>(testMetadata);
         else if (!profile.test)
-            source = std::make_unique<update::HttpInput>(std::wstring(L"https://api.github.com") + identity::latestReleaseApiPath);
+            source = std::make_unique<update::ReleaseMetadataInput>();
         else
         {
             co_await ui;
@@ -267,7 +267,7 @@ public:
             {update::FileOutput file(operation/L"update-manifest.sig");file.write(release.signature.data(),release.signature.size());file.flush();}
             update::require(profile.test && !fixture.empty(), "process_mismatch");
             FixtureInput injected(fixture, fixtureDelay);
-            pendingPackage = update::download(release.artifact, operation, cancelled, progress, &injected);
+            pendingPackage = update::download(injected, release.artifact, operation, cancelled, progress);
             update::checkCancelled(cancelled);
             co_await verifyActiveHostAsync(*authority);
             const auto process = startHelper(*authority, release.artifact, false);
