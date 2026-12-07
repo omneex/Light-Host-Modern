@@ -159,9 +159,13 @@ HostIpcServer::HostIpcServer(AudioEngine& engineToExpose, std::function<void()> 
     lightHostModern::migrateStartupRegistration(executable.parent_path() / L"Light Host Modern.exe", entry);
     if(entry!=executable)lightHostModern::migrateStartupRegistration(executable,entry);
     transport = std::make_unique<Transport>();
-    worker = std::thread([this] { run(); });
-    eventWorker = std::thread([this] { runEvents(); });
-    meterWorker = std::thread([this] { run(true); });
+    try
+    {
+        for (auto& worker : workers) worker = std::thread([this] { run(); });
+        eventWorker = std::thread([this] { runEvents(); });
+        meterWorker = std::thread([this] { run(true); });
+    }
+    catch (...) { stopWorkers(); throw; }
     startTimer(100);
 	lightHostModernLog("IPC server started at " + pipeName);
 }
@@ -169,6 +173,7 @@ HostIpcServer::HostIpcServer(AudioEngine& engineToExpose, std::function<void()> 
 HostIpcServer::~HostIpcServer()
 {
     stopTimer();
+    stopping.store(true, std::memory_order_release);
 	operations.close([this](const std::string& id) {
         lightHostModern::ipc::Request request;
         request.id = String(id);
@@ -176,17 +181,22 @@ HostIpcServer::~HostIpcServer()
         request.errorMessage = "Host is shutting down";
         return withEnvelope(lightHostModern::ipc::errorResponse(request), request.id).toStdString();
     });
-	stopping.store(true, std::memory_order_release);
-	transport->stop.signal();
-	events.close();
-	lifetime->close();
-
-	if (worker.joinable())
-		worker.join();
-	if (eventWorker.joinable()) eventWorker.join();
-	if (meterWorker.joinable()) meterWorker.join();
+    stopWorkers();
 
 	lightHostModernLog("IPC server stopped.");
+}
+
+void HostIpcServer::stopWorkers()
+{
+    stopping.store(true, std::memory_order_release);
+    transport->stop.signal();
+    events.close();
+    lifetime->close();
+    for (auto& worker : workers)
+        if (worker.joinable()) worker.join();
+    if (eventWorker.joinable()) eventWorker.join();
+    if (meterWorker.joinable()) meterWorker.join();
+    cancelPendingUpdate();
 }
 
 var HostIpcServer::revisionsJson(const lightHostModern::ipc::StateRevisions& revisions) const
@@ -199,6 +209,12 @@ var HostIpcServer::revisionsJson(const lightHostModern::ipc::StateRevisions& rev
 
 void HostIpcServer::timerCallback()
 {
+    if (quitRequested.load(std::memory_order_acquire))
+    {
+        if (quitAcknowledged.load() || GetTickCount64() >= quitDeadline)
+            JUCEApplication::getInstance()->quit();
+        return;
+    }
     drainMutations();
     using namespace lightHostModern::ipc;
     const auto currentScan = engine.getPluginScanVersion();
@@ -347,7 +363,7 @@ void HostIpcServer::run(bool metersOnly)
         Handle pipe(CreateNamedPipeW(endpoint.toWideCharPointer(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, 64 * 1024, 64 * 1024, 1000, nullptr));
+            metersOnly ? 1 : commandWorkerCount, 64 * 1024, 64 * 1024, 1000, nullptr));
         if (!pipe)
         {
             if (WaitForSingleObject(transport->stop.get(), 100) == WAIT_OBJECT_0) break;
@@ -361,10 +377,10 @@ void HostIpcServer::run(bool metersOnly)
             PipeIo input(pipe.get(), transport->stop.get(), 5000);
             if (input.read(request) == ERROR_SUCCESS)
             {
-                if (!metersOnly) responseInFlight.store(true);
                 const auto json = String::fromUTF8(request.data(), static_cast<int>(request.size())).trim();
                 String response;
-                try { response = metersOnly ? meterRequest(json) : acceptRequest(json); }
+                String terminalOperation;
+                try { response = metersOnly ? meterRequest(json) : acceptRequest(json, &terminalOperation); }
                 catch (...)
                 {
                     auto error = parseRequest(json);
@@ -379,11 +395,10 @@ void HostIpcServer::run(bool metersOnly)
                     // consumed before DisconnectNamedPipe discards unread bytes.
                     std::string acknowledgement;
                     PipeIo receipt(pipe.get(), transport->stop.get(), 5000);
-                    receipt.read(acknowledgement);
-                }
-                if (!metersOnly) {
-                    responseInFlight.store(false);
-                    if (quitRequested.load()) MessageManager::callAsync([] { JUCEApplication::getInstance()->quit(); });
+                    if (receipt.read(acknowledgement) == ERROR_SUCCESS && acknowledgement == "received"
+                        && terminalOperation.isNotEmpty() && quitRequested.load(std::memory_order_acquire)
+                        && terminalOperation == quitOperation)
+                        quitAcknowledged.store(true);
                 }
             }
         }
@@ -429,7 +444,7 @@ String HostIpcServer::operationResponse(const lightHostModern::ipc::Request& req
     return withEnvelope(JSON::toString(var(object), true), request.id);
 }
 
-String HostIpcServer::acceptRequest(const String& json)
+String HostIpcServer::acceptRequest(const String& json, String* terminalOperation)
 {
     using namespace lightHostModern::ipc;
     auto request = parseRequest(json);
@@ -437,6 +452,10 @@ String HostIpcServer::acceptRequest(const String& json)
         request.errorCode = code;
         request.errorMessage = message;
         return withEnvelope(errorResponse(request), request.id);
+    };
+    const auto replyToOperation = [&](const OperationRegistry::Record& record) {
+        if (terminalOperation && terminal(record.state)) *terminalOperation = String(record.id);
+        return operationResponse(request, record);
     };
     if (!request) return withEnvelope(errorResponse(request), request.id);
     if (request.command == "hello") { ++heartbeatRequests; return withEnvelope(commandOk(), request.id); }
@@ -461,7 +480,7 @@ String HostIpcServer::acceptRequest(const String& json)
             return fail("host_restarted", "The host restarted; the previous operation must not be repeated automatically");
         const auto record = operations.find(request.args[0].toString().toStdString());
         if (!record) return fail("operation_unknown", "The operation result is no longer available; refresh the current state");
-        return operationResponse(request, *record);
+        return replyToOperation(*record);
     }
     if (isReadOnly(request.command.toStdString())) return processRequestOnMessageThread(json);
     if (request.hostSession != hostSession)
@@ -470,27 +489,21 @@ String HostIpcServer::acceptRequest(const String& json)
     auto content = new DynamicObject();
     content->setProperty("command", request.command);
     content->setProperty("args", request.args);
-    auto admission = operations.accept(request.id.toStdString(), JSON::toString(var(content), true).toStdString());
+    const auto id = request.id.toStdString();
+    auto serialized = JSON::toString(var(content), true).toStdString();
+    OperationRegistry::Admission admission;
+    {
+        std::lock_guard<std::mutex> lock(admissionMutex);
+        if (stopping.load() || quitRequested.load()) return fail("shutting_down", "Host is shutting down");
+        pendingMutations.push_back(json);
+        try { admission = operations.accept(id, std::move(serialized)); }
+        catch (...) { pendingMutations.pop_back(); throw; }
+        if (!admission.inserted) pendingMutations.pop_back();
+    }
     if (!admission.error.empty())
         return fail(admission.error.c_str(), "The operation could not be accepted");
-    if (admission.inserted)
-    {
-        const auto gate = lifetime;
-        if (!MessageManager::callAsync([gate, request, json] {
-            gate->invoke([&](HostIpcServer& server) {
-                server.pendingMutations.push_back(json);
-                server.drainMutations();
-            });
-        }))
-        {
-            auto error = request;
-            error.errorCode = "shutting_down";
-            error.errorMessage = "Host is shutting down";
-            operations.cancel(request.id.toStdString(), withEnvelope(errorResponse(error), request.id).toStdString());
-            return fail("shutting_down", "Host is shutting down");
-        }
-    }
-    return operationResponse(request, *admission.record);
+    if (admission.inserted) triggerAsyncUpdate();
+    return replyToOperation(*admission.record);
 }
 
 void HostIpcServer::requestShutdown()
@@ -512,8 +525,19 @@ void HostIpcServer::requestLocal(const String& command, const Array<var>& args, 
 
 void HostIpcServer::drainMutations()
 {
-    if (pendingMutations.empty() || stopping.load()) return;
-    const auto json = pendingMutations.front();
+    if (drainingMutations || stopping.load() || quitRequested.load()) return;
+    String json;
+    {
+        std::lock_guard<std::mutex> lock(admissionMutex);
+        if (pendingMutations.empty()) return;
+        json = pendingMutations.front();
+    }
+    const ScopedValueSetter<bool> draining(drainingMutations, true);
+    const auto removeFront = [this] {
+        std::lock_guard<std::mutex> lock(admissionMutex);
+        pendingMutations.pop_front();
+        if (!pendingMutations.empty() && !quitRequested.load()) triggerAsyncUpdate();
+    };
     const auto request = lightHostModern::ipc::parseRequest(json);
     const auto action = request.command == "operating-command" ? request.args[0]["action"].toString() : String();
     const bool capture = request.command == "flush-session" || (request.command == "quit-host" && engine.isSessionWritable())
@@ -536,7 +560,7 @@ void HostIpcServer::drainMutations()
             captureErrorMessage = "Plugin settings could not be captured. The operation was not applied; pending settings were preserved.";
         }
     }
-    if (!operations.start(request.id.toStdString())) { pendingMutations.pop_front(); captureBarrier.reset(); engine.finishIsolatedStateCapture(); return; }
+    if (!operations.start(request.id.toStdString())) { removeFront(); captureBarrier.reset(); engine.finishIsolatedStateCapture(); return; }
     String result;
     try {
         if (captureError.isNotEmpty()) {
@@ -552,7 +576,7 @@ void HostIpcServer::drainMutations()
         auto error = request; error.errorCode = "message_too_large"; error.errorMessage = "Operation result exceeds the message limit";
         result = withEnvelope(lightHostModern::ipc::errorResponse(error), request.id);
     }
-    engine.finishIsolatedStateCapture(); captureBarrier.reset(); pendingMutations.pop_front();
+    engine.finishIsolatedStateCapture(); captureBarrier.reset(); removeFront();
     operations.finish(request.id.toStdString(), result.toStdString(), lightHostModern::parseBoundedJson(result)["status"].toString() != "error");
     ++operationRevision;
     if (completedOperationIds.size() < 257) completedOperationIds.push_back(request.id.toStdString());
@@ -561,11 +585,28 @@ void HostIpcServer::drainMutations()
     }
 }
 
+void HostIpcServer::scheduleQuit(const String& operationId)
+{
+    if (quitRequested.load()) return;
+    quitOperation = operationId;
+    quitDeadline = GetTickCount64() + 500;
+    quitAcknowledged.store(localCompletions.count(operationId.toStdString()) != 0);
+    quitRequested.store(true, std::memory_order_release);
+}
+
 String HostIpcServer::processRequestOnMessageThread(const String& request)
 {
     using Operation = lightHostModern::ipc::Operation<String>;
     auto operation = std::make_shared<Operation>();
     const auto gate = lifetime;
+    std::unique_lock<std::timed_mutex> dispatch(readDispatchMutex, std::defer_lock);
+    while (!stopping.load() && !dispatch.try_lock_for(std::chrono::milliseconds(25))) {}
+    if (stopping.load())
+    {
+        auto error = lightHostModern::ipc::parseRequest(request);
+        error.errorCode = "shutting_down"; error.errorMessage = "Host is shutting down";
+        return withEnvelope(lightHostModern::ipc::errorResponse(error), error.id);
+    }
     const bool posted = MessageManager::callAsync([gate, operation, request]
     {
         gate->invoke([&](HostIpcServer& server)
@@ -710,8 +751,7 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
         try { lightHostModern::restart::prepare((DWORD)(int64)options["uiPid"], (uint64)options["uiCreated"].toString().getLargeIntValue()); }
         catch (...) { if (reset) marker.deleteFile(); throw; }
         if (reset && !lightHostModern::RuntimeProfile::current().test) setStartWithWindows(false);
-        quitRequested.store(true);
-        if (!responseInFlight.load()) JUCEApplication::getInstance()->quit();
+        scheduleQuit(request.id);
         return commandOk();
     }
     if (command == "audio-device-options") return JSON::toString(engine.getAudioDeviceOptions(args[0].toString()), true);
@@ -1387,8 +1427,7 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
 	{
         if (engine.isSessionWritable())
             if (const auto result = engine.flushSession(); !result) return flushFailed(result);
-		quitRequested.store(true);
-		if (!responseInFlight.load()) JUCEApplication::getInstance()->quit();
+        scheduleQuit(request.id);
 		return commandOk();
 	}
 
