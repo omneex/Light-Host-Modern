@@ -1,8 +1,8 @@
 # LightHostModern
 
 <p align="left">
-<a href="https://github.com/heide-oficial/Light-Host-Modern/stargazers"><img src="https://img.shields.io/github/stars/heide-oficial/Light-Host-Modern?colorA=363a4f&colorB=e0ac00&style=for-the-badge" alt="GitHub star count"></a>
-<a href="https://github.com/heide-oficial/Light-Host-Modern/releases"><img src="https://img.shields.io/github/downloads/heide-oficial/Light-Host-Modern/total?colorA=363a4f&colorB=d53984&style=for-the-badge" alt="GitHub release download count"></a>
+<a href="https://github.com/omneex/Light-Host-Modern/stargazers"><img src="https://img.shields.io/github/stars/omneex/Light-Host-Modern?colorA=363a4f&colorB=e0ac00&style=for-the-badge" alt="GitHub star count"></a>
+<a href="https://github.com/omneex/Light-Host-Modern/releases"><img src="https://img.shields.io/github/downloads/omneex/Light-Host-Modern/total?colorA=363a4f&colorB=d53984&style=for-the-badge" alt="GitHub release download count"></a>
 <a href="docs/licensing.md"><img src="https://img.shields.io/static/v1.svg?style=for-the-badge&label=License&message=Open%20source&colorA=363a4f&colorB=b7bdf8" alt="Open-source component licensing"></a>
 </p>
 
@@ -61,19 +61,17 @@ For detailed descriptions of the screens, workflows, and internal implementation
 
 ## ⬇️ Installation
 
-### Recommended installation
+### Installed version
 
-Download `LightHostModern-2.0.0-Setup.msi` from the [2.0.0 release](https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.0), open it, and follow the Windows Installer steps. The application is installed under `%ProgramFiles%\LightHostModern` and receives Start menu and desktop shortcuts. Newer MSI releases upgrade the existing installation; the installer also migrates installations created by the legacy per-user setup.
+Download the x64 MSI from [this fork?s releases](https://github.com/omneex/Light-Host-Modern/releases) and follow the Windows Installer steps. To update an installation from this release line, close LightHostModern and run the newer MSI. Settings and sessions remain in your user profile.
 
 ### Portable version
 
-Download `LightHostModern-v2.0.0-Portable.zip` from the [2.0.0 release](https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.0), extract it to a stable folder, and run `LightHostModern.exe`. The complete self-contained app does not extract itself on every launch or require PowerShell at runtime.
-
-Starting with 2.0.0, the root executable is a stable launcher and the app lives under `versions/`. Extract the **complete** ZIP and always start the root executable. To move from a 1.x flat portable, extract 2.0.0 into a new folder once; do not copy only the new executable over the old folder. Preferences remain in the existing user profile. Internal portable updates require NTFS; other file systems use manual extraction.
+Download the portable ZIP from the same release, extract the complete archive to a fresh user-writable folder, and run `LightHostModern.exe` there. For an update, close the running app and extract the newer ZIP into another fresh folder. After checking the new version, you can remove the old application folder. Settings and sessions are shared through your user profile.
 
 ### Building from source
 
-Use GitHub's **Source code (zip)** or **Source code (tar.gz)** downloads for the `v2.0.0` tag. Follow [Build and release](docs/build-and-release.md#building-from-github-source-downloads) to install the tools and fetch the pinned public dependencies. The archive includes the application's dependency patches.
+Use the source archive from this fork or clone the repository. Follow [Build and release](docs/build-and-release.md) to build and stage the Windows runtime.
 
 ## 🔒 Privacy and disclosures
 
@@ -82,7 +80,7 @@ Use GitHub's **Source code (zip)** or **Source code (tar.gz)** downloads for the
 - Host preferences and the plugin database are stored locally through JUCE application properties. Chain/plugin state and saved profiles use separate files beside those preferences, with atomic writes and recoverable backups. Portable app files do not move these settings into the portable folder.
 - WinUI preferences are stored in `%LOCALAPPDATA%\LightHostModern\ui-settings.ini`.
 - Debug logs are created under `%APPDATA%\LightHostModern\Logs` only when the host is started with `--debug`.
-- The updater contacts this repository’s public GitHub Releases API over HTTPS. Downloads begin after an explicit choice and support cancellation. Applying an update waits for session saving and orderly shutdown; manual browser download remains available. No audio, plugin state, device settings, or personal data is uploaded.
+- The host and shell check this fork?s public GitHub Releases API over HTTPS. An available release opens in your default browser when you select **GitHub download**. The application sends no audio, plugin state, device settings, or personal data to GitHub.
 - Diagnostics are local and enabled by default. Disabling **Settings > General > Diagnostics** hides the page and stops diagnostics collection; audio processing and dashboard peak meters continue.
 - Enabling **Start with Windows** creates an entry for the current user under the Windows `Run` registry key.
 - GitHub and Ko-fi pages open in the default browser only after the user activates their corresponding controls. The app's Support page uses a bundled local Ko-fi image. The donation image in this GitHub README is hosted by Ko-fi.

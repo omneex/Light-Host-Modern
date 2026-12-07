@@ -13,6 +13,7 @@
 #include "BoundedInput.h"
 #include "UpdateContract.h"
 #include "LightHostVersion.h"
+#include "ProductIdentity.h"
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -39,8 +40,8 @@ inline std::optional<std::wstring> newerStableVersion(std::string_view bytes, co
         || static_cast<bool>(json["draft"]) || static_cast<bool>(json["prerelease"])) return {};
     const std::wstring tag(json["tag_name"].toString().toWideCharPointer());
     const auto version = update::parseVersion(tag), current = update::parseVersion(currentVersion);
-    if (!version || !current || *version <= *current
-        || json["html_url"].toString() != juce::String((L"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/" + tag).c_str())) return {};
+    if (tag.empty() || tag.front() != L'v' || !version || !current || *version <= *current
+        || json["html_url"].toString() != juce::String((identity::releaseTagUrl + tag).c_str())) return {};
     return tag;
 }
 
@@ -169,7 +170,7 @@ inline std::string fetchLatest(HANDLE cancel)
     connection.value = WinHttpConnect(session.value, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     require(connection.value != nullptr);
     Request request;
-    request.handle = WinHttpOpenRequest(connection.value, L"GET", L"/repos/heide-oficial/Light-Host-Modern/releases/latest",
+    request.handle = WinHttpOpenRequest(connection.value, L"GET", identity::latestReleaseApiPath,
         nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     require(request.handle != nullptr);
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;

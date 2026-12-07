@@ -49,7 +49,7 @@ using namespace lightHostModern::ui;
 
 namespace
 {
-    constexpr wchar_t GITHUB_REPOSITORY_URL[] = L"https://github.com/heide-oficial/Light-Host-Modern";
+    constexpr auto GITHUB_REPOSITORY_URL = lightHostModern::identity::repositoryUrl;
     constexpr wchar_t GITHUB_SHOWCASE_URL[] = L"https://github.com/heide-oficial/Light-Host-Modern/issues/new?title=%5BSHOWCASE%20VIDEO%5D%20Video%20title%20here&labels=showcase%20video&body=Here%27s%20my%20video%20showcasing%20or%20featuring%20the%20app%3A%20%5BINSERT%20LINK%20HERE%5D";
     constexpr wchar_t KOFI_URL[] = L"https://ko-fi.com/heide_oficial";
     constexpr wchar_t APP_VERSION[] = LIGHTHOST_VERSION_WIDE;
@@ -1746,7 +1746,12 @@ namespace winrt::LightHostModernWinUI::implementation
 
     fire_and_forget MainWindow::chooseUpdateMethodAsync()
     {
-        if(updateChoiceOpen || updateInstallInProgress || closeMutationsFrozen())co_return;
+        if(updateChoiceOpen || updateInstallInProgress || closeMutationsFrozen() || !updateService->latest.available)co_return;
+        if (updateService->latest.artifactUrl.empty())
+        {
+            ShellExecuteW(nullptr, L"open", updateService->latest.releaseUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            co_return;
+        }
         auto lifetime=get_strong();updateChoiceOpen=true;
         try {
             ContentDialog dialog;
@@ -1756,7 +1761,6 @@ namespace winrt::LightHostModernWinUI::implementation
             dialog.PrimaryButtonText(localization.text("update.choice.direct",L"Update in app"));
             dialog.SecondaryButtonText(localization.text("update.choice.browser",L"GitHub download"));
             dialog.CloseButtonText(localization.text("common.cancel",L"Cancel"));
-            dialog.IsPrimaryButtonEnabled(!updateService->latest.artifactUrl.empty());
             dialog.DefaultButton(ContentDialogButton::Close);
             enableDialogBackgroundDefocus(dialog);sizeDialogToViewport(dialog,RootLayout(),0.65);
             const auto choice=co_await lightHostModern::ui::showAppDialog(dialog);
@@ -2791,6 +2795,7 @@ namespace winrt::LightHostModernWinUI::implementation
             notifyAvailableRelease();
             if (updateService->latest.available && Pages().SettingsLoaded())
             {
+                updateDownloadButtonText();
                 UpdateAvailableBodyText().Text(localization.format(
                     "settings.update.bodyVersion",
                     L"LightHostModern {0} is available.",
@@ -2813,7 +2818,9 @@ namespace winrt::LightHostModernWinUI::implementation
     void MainWindow::updateDownloadButtonText()
     {
         if (!Pages().SettingsLoaded()) return;
-        DownloadUpdateButton().Content(box_value(localization.text("update.choice.button", L"Update options")));
+        DownloadUpdateButton().Content(box_value(updateService->latest.artifactUrl.empty()
+            ? localization.text("update.choice.browser", L"GitHub download")
+            : localization.text("update.choice.button", L"Update options")));
         CancelUpdateButton().Content(box_value(localization.text("common.cancel", L"Cancel")));
         Automation::AutomationProperties::SetName(UpdateTransferProgress(), localization.text("update.progress", L"Download progress"));
         presentUpdateResult();
