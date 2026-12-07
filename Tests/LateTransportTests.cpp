@@ -11,11 +11,29 @@ static std::string reply(const std::string& wire, const wchar_t* status, const w
     return winrt::to_string(response.Stringify());
 }
 
-int main()
+int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     scenarios::Runner tests;
     using scenarios::require;
+    if (argc == 2)
+    {
+        tests.run("A genuine host snapshot and guarded hello use the connected peer", [&] {
+            const std::wstring pipe = winrt::to_hstring(argv[1]).c_str();
+            auto state = std::make_shared<ClientState>();
+            std::shared_ptr<const PipePeer> peer;
+            const auto snapshot = winrt::to_string(requestAsync(state, pipe, "snapshot-manifest", 5000, {}, &peer).get());
+            require(peer && matchesReportedPeer(*peer, extractNumber(snapshot, "hostPid"), extractString(snapshot, "hostCreated")),
+                "Snapshot did not match the connected host");
+            const auto reply = winrt::to_string(requestAsync(state, pipe, "hello", 5000, peer).get());
+            require(extractString(reply, "status") == "ok"
+                && extractString(reply, "hostSession") == extractString(snapshot, "hostSession"), "Guarded hello lost the original host");
+            const auto wrong = std::make_shared<const PipePeer>(peer->pid, peer->created + 1, nullptr);
+            const auto rejected = winrt::to_string(requestAsync(state, pipe, "hello", 5000, wrong).get());
+            require(extractString(rejected, "code") == "process_mismatch", "A stale creation identity allowed a guarded request");
+        });
+        return tests.result();
+    }
     tests.run("acceptance is followed by status queries, with no mutation replay", [] {
         auto state = std::make_shared<ClientState>();
         int effects = 0, queries = 0;
@@ -150,12 +168,16 @@ int main()
         response = transportError("host_restarted", "The host changed");
         require(quitOutcome(*state, response, true) == QuitOutcome::refused, "An old process exit overrode a new host's reply");
     });
-    tests.run("host exit tracking requires the process creation identity", [] {
+    tests.run("an update snapshot must match its pipe server PID and creation identity", [] {
         const auto pid = GetCurrentProcessId();
         const auto creation = lightHostModern::processCreationTime(GetCurrentProcess());
-        require(creation > 0 && openVerifiedHostProcess(pid, std::to_string(creation))
-            && !openVerifiedHostProcess(pid, std::to_string(creation + 1))
-            && !openVerifiedHostProcess(pid, ""), "A host PID could be accepted without a matching creation time");
+        const PipePeer peer(pid, creation, nullptr);
+        require(creation > 0 && matchesReportedPeer(peer, pid, std::to_string(creation))
+            && !matchesReportedPeer(peer, pid + 1, std::to_string(creation))
+            && !matchesReportedPeer(peer, pid, std::to_string(creation + 1))
+            && !matchesReportedPeer(peer, pid, ""), "An unbound snapshot could authorize the update");
+        const PipePeer refreshed(pid, creation, nullptr), different(pid, creation + 1, nullptr);
+        require(samePeer(peer, refreshed) && !samePeer(peer, different), "A new process was mistaken for the original peer");
     });
     return tests.result();
 }

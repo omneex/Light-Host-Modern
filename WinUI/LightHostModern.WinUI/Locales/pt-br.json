@@ -420,6 +420,7 @@
   "update.error.validation_timeout": "A verificação do pacote excedeu o tempo limite. Tente novamente.",
   "update.error.process_unavailable": "O host não está mais disponível. Reabra a interface antes de atualizar.",
   "update.error.process_mismatch": "O host mudou durante a atualização. Reabra a interface antes de tentar novamente.",
+  "update.error.helper_identity_mismatch": "Não foi possível verificar o auxiliar de atualização. Reabra a interface a partir de uma instalação completa antes de tentar novamente.",
   "update.viewLog": "Ver registro da atualização",
   "update.result.completed": "A atualização foi instalada com sucesso.",
   "update.result.restart_required": "A atualização está instalada. Reinicie o Windows para concluí-la.",

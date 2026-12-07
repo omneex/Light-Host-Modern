@@ -3,8 +3,8 @@
 #include "../../Source/UpdateWindows.h"
 #include "../../Source/UpdateCache.h"
 #include "../../Source/UpdateSignature.h"
-#include "../../Source/PortablePaths.h"
-#include "HostJson.h"
+#include "../../Source/UpdateIdentity.h"
+#include "HostTransport.h"
 #include <winrt/Windows.Data.Json.h>
 #include <chrono>
 #include <fstream>
@@ -24,6 +24,13 @@ struct AvailableUpdate
 
 class UpdateService : public std::enable_shared_from_this<UpdateService>
 {
+    struct UpdateAuthority
+    {
+        update::UpdatePaths paths;
+        std::shared_ptr<const ipc::PipePeer> peer;
+        std::wstring pipe, helperDigest;
+        std::string session;
+    };
 public:
     AvailableUpdate latest;
     std::filesystem::path validatedPackage;
@@ -60,6 +67,7 @@ public:
         applicationState = std::move(state); applicationLog = std::move(resultPath);
     }
     bool portable() const { return latest.artifact.distribution == update::Distribution::portable; }
+    std::shared_ptr<const ipc::PipePeer> updatePeer() const { return packageAuthority ? packageAuthority->peer : nullptr; }
     void cancel()
     {
         cancelled.store(true, std::memory_order_relaxed);
@@ -71,15 +79,15 @@ public:
         auto lifetime = shared_from_this(); cancel();
         while (running.load(std::memory_order_acquire)) co_await winrt::resume_after(std::chrono::milliseconds(100));
     }
-    winrt::Windows::Foundation::IAsyncAction checkAsync(std::wstring currentVersion, uint32_t hostPid)
+    winrt::Windows::Foundation::IAsyncAction checkAsync(std::wstring currentVersion, std::wstring pipe,
+        std::string session, std::shared_ptr<const ipc::PipePeer> peer)
     {
         auto lifetime = shared_from_this(); winrt::apartment_context ui;
         co_await winrt::resume_background();
-        const auto host = update::processHandle(hostPid);
-        const auto executable = update::processPath(host.value);
-        update::require(executable.filename() == L"LightHostModern.exe", "process_mismatch");
-        const auto distribution = RuntimeProfile::current().test
-            ? update::Distribution::portable : update::detectDistribution(executable);
+        update::require(peer && !session.empty(), "process_mismatch");
+        const auto paths = update::resolveUpdatePaths(update::processPath(GetCurrentProcess()), RuntimeProfile::current().test);
+        update::verifyUpdateHost(paths, peer->process.get(), peer->created);
+        const auto distribution = paths.distribution;
         std::unique_ptr<update::Input> source;
         const auto& profile = RuntimeProfile::current();
         const auto testMetadata = profile.directory / L"Temp" / L"update-fixture.json";
@@ -110,6 +118,7 @@ public:
             fixtureDelay = static_cast<unsigned>(delay);
         }
         AvailableUpdate candidate;
+        std::wstring expectedHelperDigest;
         candidate.version = json.GetNamedString(L"tag_name", L"");
         candidate.releaseUrl = json.GetNamedString(L"html_url", L"");
         const auto releaseVersion = update::parseVersion(candidate.version), current = update::parseVersion(currentVersion);
@@ -144,8 +153,9 @@ public:
         if(!candidate.artifactUrl.empty()) {
             try {
                 update::require(!update::trustedUpdateKeys.empty(),"signature_untrusted");
-                update::require(distribution!=update::Distribution::portable||!update::portableRoot(executable).empty(),"portable_migration_required");
-                update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(update::portableRoot(executable)),"filesystem_unsupported");
+                update::require(distribution!=update::Distribution::portable||!paths.portableRoot.empty(),"portable_migration_required");
+                update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
+                expectedHelperDigest = trustedHelperDigest(paths);
                 auto fetch=[&](const wchar_t* name,size_t limit) {
                     std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
                     std::unique_ptr<update::Input> input;
@@ -171,9 +181,9 @@ public:
                 update::require(found,"artifact_mismatch");
             }catch(...) {candidate.artifactUrl.clear();candidate.signedManifest.clear();candidate.signature.clear();}
         }
-        const auto created = update::processCreation(host.value);
         co_await ui;
-        hostProcessId = hostPid; hostCreated = created; hostExecutable = executable;
+        availableAuthority = std::make_shared<UpdateAuthority>(
+            UpdateAuthority{paths, std::move(peer), std::move(pipe), std::move(expectedHelperDigest), std::move(session)});
         localFixture = fixtureSource; localFixtureDelay = fixtureDelay;
         latest = std::move(candidate);
     }
@@ -181,13 +191,18 @@ public:
     winrt::Windows::Foundation::IAsyncAction downloadAsync(update::ProgressCallback progress)
     {
         auto lifetime = shared_from_this(); const auto release = latest; winrt::apartment_context ui;
+        const auto authority = availableAuthority;
+        const auto fixture = localFixture;
+        const auto fixtureDelay = localFixtureDelay;
         update::require(!running.exchange(true), "operation_conflict");
         cancelled.store(false); lastError.clear(); validatedPackage.clear(); pendingPackage.clear();
+        packageAuthority.reset();
         co_await winrt::resume_background();
         struct Finish { std::atomic<bool>& value; ~Finish() { value.store(false, std::memory_order_release); } } finish{running};
         std::exception_ptr failure; std::string failureCode;
         try
         {
+            update::require(authority && !authority->helperDigest.empty(), "helper_identity_mismatch");
             release.artifact.validate();
             const auto& profile = RuntimeProfile::current();
             const auto parent = profile.test ? profile.directory / L"Temp" / L"Updates"
@@ -202,10 +217,11 @@ public:
             {update::FileOutput file(operation/L"update-manifest.json");file.write(release.signedManifest.data(),release.signedManifest.size());file.flush();}
             {update::FileOutput file(operation/L"update-manifest.sig");file.write(release.signature.data(),release.signature.size());file.flush();}
             std::unique_ptr<update::Input> injected;
-            if (!localFixture.empty()) injected = std::make_unique<FixtureInput>(localFixture, localFixtureDelay);
+            if (!fixture.empty()) injected = std::make_unique<FixtureInput>(fixture, fixtureDelay);
             pendingPackage = update::download(release.artifact, operation, cancelled, progress, injected.get());
             update::checkCancelled(cancelled);
-            const auto process = startHelper(false);
+            co_await verifyActiveHostAsync(*authority);
+            const auto process = startHelper(*authority, release.artifact, false);
             const auto started = GetTickCount64();
             while (WaitForSingleObject(process.value, 100) == WAIT_TIMEOUT)
             {
@@ -222,11 +238,15 @@ public:
         lastError = std::move(failureCode);
         if (failure) std::rethrow_exception(failure);
         validatedPackage = pendingPackage;
+        packageAuthority = authority;
+        packageArtifact = release.artifact;
     }
 
     winrt::Windows::Foundation::IAsyncAction prepareUpdateAsync()
     {
         auto lifetime = shared_from_this(); winrt::apartment_context ui;
+        const auto authority = packageAuthority;
+        const auto artifact = packageArtifact;
         update::require(!running.exchange(true), "operation_conflict");
         lastError.clear();
         co_await winrt::resume_background();
@@ -234,10 +254,11 @@ public:
         std::exception_ptr failure; std::string failureCode;
         try
         {
-            update::require((!RuntimeProfile::current().test || portable()) && !validatedPackage.empty(), "distribution_mismatch");
+            update::require(authority && (!RuntimeProfile::current().test || artifact.distribution == update::Distribution::portable)
+                && !validatedPackage.empty(), "distribution_mismatch");
             update::checkCancelled(cancelled);
-            const auto host = update::processHandle(hostProcessId, hostCreated);
-            update::require(update::detectDistribution(hostExecutable) == latest.artifact.distribution, "distribution_mismatch");
+            co_await verifyActiveHostAsync(*authority);
+            update::require(authority->paths.distribution == artifact.distribution, "distribution_mismatch");
             eventBase = L"Local\\LightHostModernUpdate-" + operation.filename().wstring();
             {
                 const std::lock_guard<std::mutex> guard(eventMutex);
@@ -248,7 +269,7 @@ public:
             update::Handle ready(CreateEventW(nullptr, TRUE, FALSE, (eventBase + L"-ready").c_str()));
             update::windowsCheck(bool(ready), "helper_start_failed");
             update::checkCancelled(cancelled);
-            helper = startHelper(true);
+            helper = startHelper(*authority, artifact, true);
             HANDLE signals[] = {ready.value, helper.value};
             const auto started = GetTickCount64();
             for (;;)
@@ -296,10 +317,11 @@ private:
         }
     };
     std::atomic<bool> cancelled{false}, running{false};
-    std::filesystem::path hostExecutable, operation, pendingPackage;
+    std::filesystem::path operation, pendingPackage;
     std::filesystem::path localFixture;
     unsigned localFixtureDelay = 0;
-    uint32_t hostProcessId = 0; uint64_t hostCreated = 0;
+    std::shared_ptr<const UpdateAuthority> availableAuthority, packageAuthority;
+    update::Artifact packageArtifact;
     update::Handle helper, armEvent, cancelEvent, cacheLease;
     std::wstring eventBase;
     std::mutex eventMutex;
@@ -315,27 +337,75 @@ private:
     { const auto state = ipc::extractString(result, "state"); return state.empty() || state == "validated" || state == "ready" ? fallback : state; }
     void discardPackage()
     { if (!pendingPackage.empty()) DeleteFileW(pendingPackage.c_str()); pendingPackage.clear(); }
-    update::Handle startHelper(bool apply)
+    static std::wstring trustedHelperDigest(const update::UpdatePaths& paths)
     {
-        const auto source = hostExecutable.parent_path() / L"LightHostModernUpdateHelper.exe";
-        const auto executable = apply ? operation / L"LightHostModernUpdateHelper.exe" : source;
-        if (apply) update::windowsCheck(CopyFileW(source.c_str(), executable.c_str(), TRUE), "helper_start_failed");
+        update::PinnedUpdateFile helper(paths.helper);
+        const auto digest = helper.sha256();
+        if (paths.distribution == update::Distribution::installed) return digest;
+
+        const auto folder = paths.host.parent_path();
+        const auto inventoryPath = folder / L"payload-manifest.json";
+        update::PinnedUpdateFile inventoryFile(inventoryPath);
+        const auto inventoryDigest = inventoryFile.sha256();
+        const auto inventory = ipc::parseObject(update::readSmallFile(inventoryPath));
+        update::require(inventory.GetNamedNumber(L"formatVersion", 0) == 1
+            && inventory.GetNamedString(L"platform", L"") == L"x64", "helper_identity_mismatch");
+        const auto layoutPath = paths.portableRoot / L"portable-layout.json";
+        update::PinnedUpdateFile layoutFile(layoutPath);
+        const auto layout = ipc::parseObject(update::readSmallFile(layoutPath));
+        update::require(layout.GetNamedNumber(L"formatVersion", 0) == 1, "helper_identity_mismatch");
+        const auto initial = layout.GetNamedObject(L"initial");
+        if (initial.GetNamedString(L"id", L"") == folder.filename().wstring())
+            update::require(update::normalizedDigest(std::wstring(initial.GetNamedString(L"inventoryHash"))) == inventoryDigest,
+                "helper_identity_mismatch");
+        else
+        {
+            const auto manifestPath = folder / L".update-manifest.json", signaturePath = folder / L".update-manifest.sig";
+            update::PinnedUpdateFile manifestFile(manifestPath), signatureFile(signaturePath);
+            const auto body = update::readSmallFile(manifestPath);
+            const auto manifest = ipc::parseObject(body);
+            auto signature = update::readSmallFile(signaturePath, 16384);
+            const auto first = signature.find_first_not_of(" \t\r\n");
+            update::require(first != std::string::npos, "signature_invalid");
+            signature = signature.substr(first, signature.find_last_not_of(" \t\r\n") - first + 1);
+            update::verifyManifestSignature(body, signature,
+                winrt::to_string(manifest.GetNamedString(L"keyId")));
+            update::require(update::normalizedDigest(std::wstring(manifest.GetNamedString(L"portableInventorySha256"))) == inventoryDigest,
+                "helper_identity_mismatch");
+        }
+        bool found = false;
+        for (const auto& value : inventory.GetNamedArray(L"files"))
+        {
+            const auto file = value.GetObject();
+            if (file.GetNamedString(L"path", L"") != L"LightHostModernUpdateHelper.exe") continue;
+            update::require(!found && update::normalizedDigest(std::wstring(file.GetNamedString(L"sha256"))) == digest,
+                "helper_identity_mismatch");
+            found = true;
+        }
+        update::require(found, "helper_identity_mismatch");
+        return digest;
+    }
+    static winrt::Windows::Foundation::IAsyncAction verifyActiveHostAsync(const UpdateAuthority& authority)
+    {
+        auto transport = std::make_shared<ipc::ClientState>();
+        const auto response = winrt::to_string(co_await ipc::requestAsync(transport, authority.pipe, "hello", 3000, authority.peer));
+        update::require(ipc::extractString(response, "status") == "ok"
+            && ipc::extractString(response, "hostSession") == authority.session, "process_mismatch");
+        update::verifyUpdateHost(authority.paths, authority.peer->process.get(), authority.peer->created);
+    }
+    update::Handle startHelper(const UpdateAuthority& authority, const update::Artifact& artifact, bool apply)
+    {
+        update::verifyUpdateHost(authority.paths, authority.peer->process.get(), authority.peer->created);
         std::vector<std::wstring> arguments{L"--mode", apply ? L"apply" : L"validate-signed", L"--operation", operation.wstring(),
-            L"--package", pendingPackage.wstring(), L"--version", latest.artifact.version, L"--size", std::to_wstring(latest.artifact.bytes),
-            L"--sha256", latest.artifact.digest, L"--distribution", portable() ? L"portable" : L"installed"};
+            L"--package", pendingPackage.wstring(), L"--version", artifact.version, L"--size", std::to_wstring(artifact.bytes),
+            L"--sha256", artifact.digest, L"--distribution", artifact.distribution == update::Distribution::portable ? L"portable" : L"installed"};
         if (apply)
-            arguments.insert(arguments.end(), {L"--host-pid", std::to_wstring(hostProcessId), L"--host-created", std::to_wstring(hostCreated),
+            arguments.insert(arguments.end(), {L"--host-pid", std::to_wstring(authority.peer->pid), L"--host-created", std::to_wstring(authority.peer->created),
                 L"--ui-pid", std::to_wstring(GetCurrentProcessId()), L"--ui-created", std::to_wstring(update::processCreation(GetCurrentProcess())),
                 L"--events", eventBase});
         const auto& profile = RuntimeProfile::current();
         if (profile.test) arguments.insert(arguments.end(), {L"--test-profile", profile.name, L"--profile-root", profile.directory.parent_path().wstring()});
-        auto line = update::quoteArgument(executable.wstring());
-        for (const auto& argument : arguments) line += L" " + update::quoteArgument(argument);
-        STARTUPINFOW startup{sizeof(startup)}; startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION process{};
-        update::windowsCheck(CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-            nullptr, operation.c_str(), &startup, &process), "helper_start_failed");
-        CloseHandle(process.hThread); return update::Handle(process.hProcess);
+        return update::launchVerifiedUpdateHelper(authority.paths, authority.helperDigest, operation, apply, arguments);
     }
 };
 }

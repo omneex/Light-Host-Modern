@@ -16,6 +16,44 @@
 
 namespace lightHostModern::ipc
 {
+struct PipePeer
+{
+    DWORD pid;
+    uint64_t created;
+    Handle process;
+    PipePeer(DWORD id, uint64_t birth, HANDLE handle) : pid(id), created(birth), process(handle) {}
+};
+
+inline bool samePeer(const PipePeer& left, const PipePeer& right)
+{
+    return left.pid == right.pid && left.created == right.created && left.created != 0;
+}
+
+inline bool matchesReportedPeer(const PipePeer& peer, double reportedPid, const std::string& reportedCreation)
+{
+    return reportedPid == peer.pid && peer.created != 0 && std::to_string(peer.created) == reportedCreation;
+}
+
+struct PipePeerMismatch {};
+
+inline std::shared_ptr<const PipePeer> queryPipePeer(HANDLE pipe)
+{
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !pid) return {};
+    const auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    const auto birth = processCreationTime(process);
+    ULONG confirmed = 0;
+    if (!birth || !GetNamedPipeServerProcessId(pipe, &confirmed) || confirmed != pid
+        || WaitForSingleObject(process, 0) != WAIT_TIMEOUT)
+    {
+        CloseHandle(process);
+        return {};
+    }
+    try { return std::make_shared<PipePeer>(pid, birth, process); }
+    catch (...) { CloseHandle(process); throw; }
+}
+
 // One FIFO for commands and snapshots. The coroutine copies all inputs before
 // suspension and owns transport state until cancellation has been drained.
 class ClientState
@@ -118,9 +156,15 @@ inline std::string encodeRequest(const std::string& request, const winrt::hstrin
 }
 
 inline std::string exchangeRequest(ClientState& state, const std::wstring& pipeName,
-                                   const std::string& request, DWORD timeoutMs)
+                                   const std::string& request, DWORD timeoutMs,
+                                   const std::shared_ptr<const PipePeer>& expectedPeer,
+                                   std::shared_ptr<const PipePeer>* responsePeer)
 {
-    if (state.transport) return state.transport(pipeName, request, timeoutMs);
+    if (state.transport)
+    {
+        if (expectedPeer) throw PipePeerMismatch{};
+        return state.transport(pipeName, request, timeoutMs);
+    }
     const auto started = GetTickCount64();
     const auto deadline = started + timeoutMs;
     const auto openingDeadline = started + (timeoutMs < 5000 ? timeoutMs : 5000);
@@ -138,6 +182,8 @@ inline std::string exchangeRequest(ClientState& state, const std::wstring& pipeN
     }
     Handle pipe(raw);
     if (!pipe) return {};
+    const auto peer = expectedPeer || responsePeer ? queryPipePeer(pipe.get()) : nullptr;
+    if (expectedPeer && (!peer || !samePeer(*expectedPeer, *peer))) throw PipePeerMismatch{};
     DWORD mode = PIPE_READMODE_MESSAGE;
     if (!SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr)) return {};
     const auto now = GetTickCount64();
@@ -147,6 +193,7 @@ inline std::string exchangeRequest(ClientState& state, const std::wstring& pipeN
     std::string response;
     if (io.read(response) != ERROR_SUCCESS) return {};
     io.write("received");
+    if (responsePeer) *responsePeer = peer;
     return response;
 }
 
@@ -160,7 +207,8 @@ inline std::string transportError(const char* code, const char* message)
 }
 
 inline winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(
-    std::shared_ptr<ClientState> state, std::wstring pipeName, std::string request, DWORD timeoutMs = 120000)
+    std::shared_ptr<ClientState> state, std::wstring pipeName, std::string request, DWORD timeoutMs = 120000,
+    std::shared_ptr<const PipePeer> expectedPeer = {}, std::shared_ptr<const PipePeer>* responsePeer = nullptr)
 {
     // The budget starts before admission, not after the FIFO becomes available.
     const auto deadline = GetTickCount64() + timeoutMs;
@@ -216,13 +264,14 @@ inline winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(
         co_return winrt::to_hstring(transportError("queue_timeout", "The request expired before it was sent"));
     try
     {
-        auto exchange = [&](const std::string& action, const std::string& actionId) {
+        auto exchange = [&](const std::string& action, const std::string& actionId,
+                            std::shared_ptr<const PipePeer>* actualPeer = nullptr) {
             auto wire = parseObject(encodeRequest(action, winrt::to_hstring(actionId)));
             wire.SetNamedValue(L"hostSession", JsonValue::CreateStringValue(winrt::to_hstring(state->hostSession)));
             const auto now = GetTickCount64();
             if (now >= deadline) return std::string{};
             auto response = exchangeRequest(*state, pipeName, winrt::to_string(wire.Stringify()),
-                static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(5000))));
+                static_cast<DWORD>((std::min)(deadline - now, static_cast<ULONGLONG>(5000))), expectedPeer, actualPeer);
             if (!response.empty() && (extractNumber(response, "version", -1) != protocolVersion
                 || extractString(response, "id") != actionId))
                 return transportError("incompatible_version", "Host and UI protocol versions do not match. Restart both with the same version.");
@@ -270,7 +319,13 @@ inline winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(
         if (GetTickCount64() >= deadline) co_return winrt::to_hstring(
             transportError("queue_timeout", "The request expired before it was sent"));
         if (mutation) state->pending.push_back({idText, state->hostSession});
-        auto response = exchange(request, idText);
+        std::string response;
+        try { response = exchange(request, idText, responsePeer); }
+        catch (PipePeerMismatch const&)
+        {
+            if (mutation) state->pending.pop_back();
+            throw;
+        }
         if (response.empty()) co_return L"";
         const auto session = extractString(response, "hostSession");
         if (!session.empty()) state->hostSession = session;
@@ -287,20 +342,12 @@ inline winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(
             if (response.empty()) co_return L"";
         }
     }
+    catch (PipePeerMismatch const&) { co_return winrt::to_hstring(transportError("process_mismatch", "The connected host process changed")); }
     catch (winrt::hresult_error const&) { co_return L""; }
     catch (std::exception const&) { co_return winrt::to_hstring(transportError("invalid_arguments", "Invalid host command arguments")); }
 }
 
 enum class QuitOutcome { pending, completed, refused };
-
-inline std::shared_ptr<Handle> openVerifiedHostProcess(DWORD pid, const std::string& expectedCreation)
-{
-    if (!pid || expectedCreation.empty()) return {};
-    auto process = std::make_shared<Handle>(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-    if (!*process) return {};
-    const auto creation = processCreationTime(process->get());
-    return creation && std::to_string(creation) == expectedCreation ? process : nullptr;
-}
 
 // A dedicated quit transport has one mutation. After each awaited request, its
 // pending record and any reconciled result belong to that original quit.

@@ -24,6 +24,10 @@ Settings offers **Update in app**, **Download from GitHub**, and **Cancel**. The
 
 Before applying either distribution, the UI asks the host to `flush-session`. A helper copied outside the application directory validates and holds the package against modification, opens handles to the exact host/UI process instances, and acknowledges readiness. The UI then arms the helper, requests host shutdown and exits. Arming comes first because the host also closes its UI during shutdown; normal window cleanup must not cancel a committed update. Both processes must exit and the helper must be armed before replacing files. Cancellation, missing acknowledgement, process identity mismatch or the helper's two-minute shutdown deadline aborts application. This apply helper never kills the running host or UI to complete an update.
 
+The updater matches the snapshot's host PID and creation time against the process serving that named-pipe connection. It derives the expected host and helper paths from the running shell's installation layout. Installed updates rely on the registered installation path and its filesystem permissions as the trust anchor. Portable payloads rely on the layout's initial inventory or the signed inventory of a later release. Keep a portable installation in a directory writable only by trusted accounts.
+
+The validated package retains the original host identity through shutdown. Both helper launches check the bound host and pin the same verified helper bytes. The apply launch also verifies the cache copy against those bytes and uses System32 ahead of its writable cache for Windows DLLs.
+
 ## Versioned portable application
 
 Portable distributions have a stable `LightHostModern.exe` launcher at the root and complete payloads under `versions/<version>-<inventory-hash>/`. `portable-layout.json` identifies the initially extracted payload. Normal updates never overwrite the root launcher or the active payload. Old flat portables require one manual extraction of the new distribution; preferences remain in the existing user profile.

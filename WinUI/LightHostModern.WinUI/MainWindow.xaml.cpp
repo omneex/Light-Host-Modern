@@ -2773,9 +2773,9 @@ namespace winrt::LightHostModernWinUI::implementation
             co_await updateService->loadApplicationResultAsync();
             if (windowClosing) co_return;
             presentUpdateResult();
-            const auto hostPid = lightHostModern::ipc::extractNumber(hostConnection->snapshotJson, "hostPid");
-            if (hostPid <= 0 || hostPid > UINT32_MAX) { winUILog("Update check deferred: host process identity unavailable."); updateCheckStarted=false; co_return; }
-            co_await updateService->checkAsync(APP_VERSION, static_cast<uint32_t>(hostPid));
+            const auto peer = hostConnection->snapshotPeer;
+            if (!peer) { winUILog("Update check deferred: host process identity unavailable."); updateCheckStarted=false; co_return; }
+            co_await updateService->checkAsync(APP_VERSION, hostConnection->pipeName, hostConnection->session, peer);
             if (windowClosing) co_return;
             winUILog("Release check completed: " + to_string(updateService->latest.version) + (updateService->latest.available ? " (newer release)." : " (no newer release)."));
             notifyAvailableRelease();
@@ -2871,10 +2871,15 @@ namespace winrt::LightHostModernWinUI::implementation
             if (windowClosing) co_return;
             CancelUpdateButton().IsEnabled(false);
             UpdateAvailableBodyText().Text(localization.text("update.preparing", L"Preparing the update..."));
+            const auto peer = updateService->updatePeer();
             std::string flushResponse;
-            if (!(co_await sendCommand("flush-session", false, &flushResponse)))
-                throw lightHostModern::update::Error(extractString(flushResponse, "code") == "session_capture_failed"
-                    ? "session_capture_failed" : "session_save_failed");
+            if (!peer) throw lightHostModern::update::Error("process_mismatch");
+            if (!(co_await sendCommand("flush-session", false, &flushResponse, peer)))
+            {
+                const auto code = extractString(flushResponse, "code");
+                throw lightHostModern::update::Error(code == "session_capture_failed" || code == "process_mismatch"
+                    ? code : "session_save_failed");
+            }
             if (windowClosing) co_return;
             co_await updateService->prepareUpdateAsync();
             if (windowClosing) { updateService->cancel(); co_return; }
@@ -2885,12 +2890,13 @@ namespace winrt::LightHostModernWinUI::implementation
             updateService->armUpdate();
             const auto previousCloseBehavior=closeQuitsHost;
             closeQuitsHost = false;
-            const auto shutdown=to_string(co_await hostConnection->requestAsync("quit-host"));
+            const auto shutdown=to_string(co_await hostConnection->requestAsync("quit-host", 120000, peer));
             if(windowClosing)co_return;
             if(extractString(shutdown,"status")!="ok") {
                 updateService->abortUpdate();closeQuitsHost=previousCloseBehavior;
-                throw lightHostModern::update::Error(extractString(shutdown, "code") == "session_capture_failed"
-                    ? "session_capture_failed" : "shutdown_failed");
+                const auto code = extractString(shutdown, "code");
+                throw lightHostModern::update::Error(code == "session_capture_failed" || code == "process_mismatch"
+                    ? code : "shutdown_failed");
             }
             co_await finishNormalCloseAsync();
             co_return;
@@ -4241,7 +4247,7 @@ namespace winrt::LightHostModernWinUI::implementation
     }
 
     winrt::Windows::Foundation::IAsyncOperation<bool> MainWindow::sendCommand(std::string command, bool chainPrepared,
-        std::string* commandResponse)
+        std::string* commandResponse, std::shared_ptr<const lightHostModern::ipc::PipePeer> expectedPeer)
     {
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto deadline=pendingNormalClose?normalCloseDeadline:GetTickCount64()+120000;
@@ -4328,7 +4334,8 @@ namespace winrt::LightHostModernWinUI::implementation
             if(!valid){showNotification(localization.text("audio.selectionFailed",L"Could not apply this audio selection. Refresh the device list and try again.").c_str());co_await refreshSnapshot(true);co_return false;}
         }
         const auto now=GetTickCount64();if(now>=deadline)co_return false;
-        const auto response = winrt::to_string(co_await hostConnection->requestAsync(command,static_cast<DWORD>((std::min)(deadline-now,static_cast<ULONGLONG>(120000)))));
+        const auto response = winrt::to_string(co_await hostConnection->requestAsync(command,
+            static_cast<DWORD>((std::min)(deadline-now,static_cast<ULONGLONG>(120000))), std::move(expectedPeer)));
         if (commandResponse) *commandResponse = response;
         lastCommandResponse = response;
         if (windowClosing) co_return !response.empty();
