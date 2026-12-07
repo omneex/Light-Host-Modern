@@ -14,7 +14,7 @@
       <Directory Id="ForkPublisherFolder" Name="omneex">
         <Directory Id="INSTALLFOLDER" Name="LightHostModern">
           <Component Id="HostExecutableComponent">
-            <File Id="HostExecutable" Source="!(bindpath.Runtime)\LightHostModern.exe">
+            <File Id="HostExecutable" KeyPath="yes" Source="!(bindpath.Runtime)\LightHostModern.exe">
               <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="LightHostModern (omneex)"
                         Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
             </File>
