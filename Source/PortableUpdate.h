@@ -39,6 +39,57 @@ class PortableUpdate
             std::error_code error;std::filesystem::remove_all(work,error);
         }catch(...){}
     }
+    bool reusablePayload(const PayloadRef& next) const {
+        try {
+            verifyPayload(root, next, false, trust);
+            return true;
+        } catch (const Error& error) {
+            const auto& code = error.code;
+            if (code == "checksum_mismatch" || code == "metadata_invalid" || code == "size_mismatch"
+                || code == "package_incomplete" || code == "package_invalid"
+                || code == "signature_invalid" || code == "signature_untrusted")
+                return false;
+            throw;
+        }
+    }
+    void publishPayload(const PortableStore& store, const PayloadRef& next, const std::filesystem::path& staging,
+                        const std::function<bool()>& cancelled) const {
+        const auto target = root / L"versions" / next.id.toWideCharPointer();
+        noReparsePath(target);
+        require(!cancelled(), "cancelled");
+        const bool exists = std::filesystem::exists(target);
+        if (exists && reusablePayload(next)) return;
+        require(!store.repairProtected(next.id), "operation_conflict");
+        if (!exists) {
+            require(!cancelled(), "cancelled");
+            windowsCheck(MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH), "storage_failed");
+            return;
+        }
+        require(std::filesystem::is_directory(target), "unsafe_update_path");
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(target)) noReparsePath(entry.path());
+        const auto inventory = target / L"payload-manifest.json";
+        if (std::filesystem::is_regular_file(inventory)) {
+            // A running payload holds this file without delete sharing. The
+            // portable lock also prevents a launcher from selecting it here.
+            Handle probe(CreateFileW(inventory.c_str(), GENERIC_READ | DELETE, FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            windowsCheck(bool(probe), "operation_conflict");
+        }
+        const auto quarantine = root / (L".lighthost-damaged-" + std::wstring(next.id.toWideCharPointer())
+            + L"-" + std::wstring(juce::Uuid().toString().toWideCharPointer()));
+        noReparsePath(quarantine);
+        require(!cancelled(), "cancelled");
+        windowsCheck(MoveFileExW(target.c_str(), quarantine.c_str(), MOVEFILE_WRITE_THROUGH), "storage_failed");
+        try {
+            require(!cancelled(), "cancelled");
+            windowsCheck(MoveFileExW(staging.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH), "storage_failed");
+        } catch (...) {
+            // Never replace a new occupant. If the restore itself fails, the
+            // displaced directory remains outside automatic staging cleanup.
+            MoveFileExW(quarantine.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
+            throw;
+        }
+    }
 public:
     explicit PortableUpdate(UpdateTrust trusted={}):trust(trusted){}
     ~PortableUpdate(){cleanWork();}
@@ -55,6 +106,7 @@ public:
     void prepare(const std::filesystem::path& package,const Artifact& artifact,const std::filesystem::path& destination,
         const std::function<bool()>& cancelled=[] {return false;})
     {
+        candidate = {};
         require(artifact.distribution==Distribution::portable,"distribution_mismatch");
         root=extendedFilePath(destination);noReparsePath(root);
         require(std::filesystem::is_regular_file(root/L"portable-layout.json"),"portable_migration_required");
@@ -70,10 +122,10 @@ public:
         const auto index=zip.getIndexOfFileName("portable-layout.json");require(index>=0,"portable_migration_required");
         auto layoutStream=std::unique_ptr<juce::InputStream>(zip.createStreamForEntry(index));require(bool(layoutStream),"package_invalid");
         const auto layout=parseBoundedJson(layoutStream->readEntireStreamAsString());require((int)layout["formatVersion"]==portableLayoutVersion,"layout_unsupported");
-        candidate=PayloadRef::parse(layout["initial"]);
-        require(normalizedDigest(signedManifest["portableInventorySha256"].toString().toWideCharPointer())==normalizedDigest(candidate.inventoryHash.toWideCharPointer()),"checksum_mismatch");
-        const auto prefix="versions/"+candidate.id+"/";
-        const auto staging=work/L"versions"/candidate.id.toWideCharPointer();std::filesystem::create_directories(staging);
+        const auto next=PayloadRef::parse(layout["initial"]);
+        require(normalizedDigest(signedManifest["portableInventorySha256"].toString().toWideCharPointer())==normalizedDigest(next.inventoryHash.toWideCharPointer()),"checksum_mismatch");
+        const auto prefix="versions/"+next.id+"/";
+        const auto staging=work/L"versions"/next.id.toWideCharPointer();std::filesystem::create_directories(staging);
         std::array<char,262144> buffer{};
         for(int i=0;i<zip.getNumEntries();++i) {
             require(!cancelled(),"cancelled");const auto* entry=zip.getEntry(i);const auto name=entry->filename.replaceCharacter('\\','/');
@@ -88,10 +140,9 @@ public:
         for(const auto* name:{L"update-manifest.json",L"update-manifest.sig"}) {
             const auto body=readSmallFile(package.parent_path()/name);FileOutput output(staging/(L"."+std::wstring(name)));output.write(body.data(),body.size());output.flush();
         }
-        verifyPayload(work,candidate,false,trust);
-        require(!cancelled(),"cancelled");const auto target=root/L"versions"/candidate.id.toWideCharPointer();noReparsePath(target);
-        if(std::filesystem::exists(target))verifyPayload(root,candidate,false,trust);
-        else windowsCheck(MoveFileExW(extendedFilePath(staging).c_str(),extendedFilePath(target).c_str(),MOVEFILE_WRITE_THROUGH),"storage_failed");
+        verifyPayload(work,next,false,trust);
+        publishPayload(store,next,staging,cancelled);
+        candidate=next;
         cleanWork();work.clear();
     }
     void apply(const std::function<void(size_t)>& checkpoint={}) {

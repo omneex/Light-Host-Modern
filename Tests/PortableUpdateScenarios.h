@@ -51,8 +51,15 @@ std::filesystem::path signedZipFixture(const TestSigningKey& key,PayloadRef& can
     const auto body=juce::JSON::toString(juce::var(manifest.get()),true).toStdString();juce::File((operation/L"update-manifest.json").c_str()).replaceWithText(body);
     juce::File((operation/L"update-manifest.sig").c_str()).replaceWithText(key.sign(body));return path;
 }
+std::vector<std::filesystem::path> retainedRepairs(const std::filesystem::path& root, const PayloadRef& payload) {
+    const auto prefix = L".lighthost-damaged-" + std::wstring(payload.id.toWideCharPointer()) + L"-";
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+        if (entry.path().filename().wstring().rfind(prefix, 0) == 0) paths.push_back(entry.path());
+    return paths;
+}
 void realPortablePackageScenario(scenarios::Runner& runner, const std::filesystem::path& source) {
-    runner.run("Actual release ZIP prepares, activates and recovers using the production portable engine", [&] {
+    runner.run("Actual portable ZIP prepares, repairs, activates and recovers using the production engine", [&] {
         TestSigningKey key; const auto operation = directory(), root = directory();
         const auto package = operation / source.filename();
         std::filesystem::copy_file(source, package);
@@ -75,6 +82,10 @@ void realPortablePackageScenario(scenarios::Runner& runner, const std::filesyste
         juce::File((operation/L"update-manifest.sig").c_str()).replaceWithText(key.sign(body));
         const auto previous = layoutFixture(root, "1.0.0");
         PortableStore store(root, key.trust());
+        { PortableUpdate update(key.trust()); update.prepare(package, artifact, root); }
+        const auto prepared = root / L"versions" / candidate.id.toWideCharPointer();
+        juce::File((prepared / L"release-info.json").c_str()).replaceWithText("damaged release metadata");
+        require(!store.valid(candidate), "test_damage_not_detected");
         { PortableUpdate update(key.trust()); update.prepare(package, artifact, root); update.apply(); }
         auto state = store.load(); scenarios::require(store.select(state).id == candidate.id, "Actual package was not activated");
         scenarios::require(std::filesystem::is_regular_file(root/L"versions"/candidate.id.toWideCharPointer()/L"LightHostModernWorker.exe"), "Worker missing after real package application");
@@ -159,6 +170,116 @@ void portableScenarios(scenarios::Runner& runner) {
         TestSigningKey key;PayloadRef next;const auto package=signedZipFixture(key,next),root=directory();const auto first=layoutFixture(root,"1.2.1");
         {PortableUpdate update(key.trust());expect("cancelled",[&]{update.prepare(package,forFile(package),root,[]{return true;});});}
         PortableStore store(root,key.trust());auto state=store.load();scenarios::require(store.select(state).id==first.id,"Cancelled update changed selection");
+    });
+    runner.run("A signed retry repairs a damaged inactive payload after rollback", [] {
+        TestSigningKey key; PayloadRef next;
+        const auto package = signedZipFixture(key, next), root = directory();
+        const auto first = layoutFixture(root, "1.2.1");
+        const auto target = root / L"versions" / next.id.toWideCharPointer();
+        PortableStore store(root, key.trust());
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); update.apply(); }
+        auto failed = store.load(); failed.launching = true; store.save(failed);
+        juce::File((target / L"LightHostModern.exe").c_str()).replaceWithText("damaged");
+        juce::File((target / L"kept-user-data.txt").c_str()).replaceWithText("keep");
+        auto recovered = store.load();
+        scenarios::require(store.select(recovered).id == first.id, "Initial rollback lost the confirmed release");
+
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); }
+        scenarios::require(store.valid(next) && store.load().candidate.empty()
+            && store.load().confirmed.id == first.id, "Repair published a descriptor before activation");
+        auto retained = retainedRepairs(root, next);
+        scenarios::require(retained.size() == 1, "The displaced release was not retained exactly once");
+        const auto quarantine = retained.front();
+        scenarios::require(readSmallFile(quarantine / L"kept-user-data.txt") == "keep"
+            && readSmallFile(quarantine / L"LightHostModern.exe") == "damaged", "Repair discarded displaced data");
+        const auto repairedHost = target / L"LightHostModern.exe";
+        juce::File(repairedHost.c_str()).replaceWithText("damaged again");
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); }
+        retained = retainedRepairs(root, next);
+        scenarios::require(retained.size() == 2 && store.valid(next), "The earlier quarantine blocked a new repair");
+        const auto newerQuarantine = retained[retained.front() == quarantine ? 1 : 0];
+        scenarios::require(readSmallFile(newerQuarantine / L"LightHostModern.exe") == "damaged again",
+            "Repair discarded the newly damaged payload");
+        std::filesystem::last_write_time(repairedHost, std::filesystem::last_write_time(repairedHost) - std::chrono::hours(24));
+        const auto repairedTime = std::filesystem::last_write_time(repairedHost);
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); update.apply(); }
+        auto active = store.load();
+        scenarios::require(store.select(active).id == next.id && store.valid(first)
+            && readSmallFile(quarantine / L"kept-user-data.txt") == "keep"
+            && retainedRepairs(root, next).size() == 2
+            && std::filesystem::last_write_time(repairedHost) == repairedTime,
+            "A verified existing payload was replaced or reuse changed rollback or retained data");
+    });
+    runner.run("Repair protects selected descriptors and a leased payload", [] {
+        TestSigningKey key; PayloadRef next;
+        const auto package = signedZipFixture(key, next), root = directory();
+        const auto first = layoutFixture(root, "1.2.1");
+        const auto target = root / L"versions" / next.id.toWideCharPointer();
+        PortableStore store(root, key.trust());
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); }
+        juce::File((target / L"LightHostModern.exe").c_str()).replaceWithText("damaged");
+        const auto reject = [&] {
+            PortableUpdate update(key.trust());
+            expect("operation_conflict", [&] { update.prepare(package, forFile(package), root); });
+            expect("package_incomplete", [&] { update.apply(); });
+            scenarios::require(readSmallFile(target / L"LightHostModern.exe") == "damaged", "Protected payload was moved");
+        };
+        { FileInput held(target / L"payload-manifest.json"); reject(); }
+        auto state = store.load();
+        store.save(state);
+        {
+            const auto slot = root / L"portable-state-1.json";
+            Handle unreadable(CreateFileW(slot.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            scenarios::require(bool(unreadable), "Could not lock an existing descriptor");
+            PortableUpdate update(key.trust());
+            expect("package_unavailable", [&] { update.prepare(package, forFile(package), root); });
+            scenarios::require(readSmallFile(target / L"LightHostModern.exe") == "damaged", "An unreadable descriptor allowed repair");
+        }
+        state.candidate = next; store.save(state); reject();
+        state.confirmed = next; state.candidate = {}; store.save(state); reject();
+        state.confirmed = first; state.previous = next; store.save(state); reject();
+        state.previous = {}; store.save(state); reject(); // Still the fallback slot's previous release.
+        scenarios::require(store.valid(first), "Failed repairs changed the launchable release");
+    });
+    runner.run("Cancelled or interrupted repair keeps the confirmed release launchable", [] {
+        TestSigningKey key; PayloadRef next;
+        const auto package = signedZipFixture(key, next), root = directory();
+        const auto first = layoutFixture(root, "1.2.1");
+        const auto target = root / L"versions" / next.id.toWideCharPointer();
+        PortableStore store(root, key.trust());
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); }
+        juce::File((target / L"LightHostModern.exe").c_str()).replaceWithText("damaged");
+        {
+            PortableUpdate update(key.trust());
+            expect("cancelled", [&] {
+                update.prepare(package, forFile(package), root, [&] { return !retainedRepairs(root, next).empty(); });
+            });
+            expect("package_incomplete", [&] { update.apply(); });
+        }
+        scenarios::require(retainedRepairs(root, next).empty()
+            && readSmallFile(target / L"LightHostModern.exe") == "damaged", "Cancellation did not restore the displaced directory");
+        {
+            PortableUpdate update(key.trust());
+            expect("storage_failed", [&] {
+                update.prepare(package, forFile(package), root, [&] {
+                    if (!retainedRepairs(root, next).empty()) std::filesystem::create_directory(target);
+                    return false;
+                });
+            });
+        }
+        const auto retained = retainedRepairs(root, next);
+        scenarios::require(retained.size() == 1, "Failed repair did not retain its displaced directory");
+        const auto quarantine = retained.front();
+        scenarios::require(std::filesystem::is_empty(target)
+            && readSmallFile(quarantine / L"LightHostModern.exe") == "damaged", "Failed repair overwrote a new target or discarded the displaced payload");
+        // After process interruption the next run can likewise encounter a
+        // retained quarantine and no destination directory.
+        std::filesystem::remove(target);
+        auto state = store.load();
+        scenarios::require(store.select(state).id == first.id && store.valid(first), "Interrupted repair lost the launchable release");
+        { PortableUpdate update(key.trust()); update.prepare(package, forFile(package), root); update.apply(); }
+        scenarios::require(store.valid(next) && store.load().confirmed.id == first.id
+            && readSmallFile(quarantine / L"LightHostModern.exe") == "damaged", "Retry failed after an interrupted publication");
     });
 }
 }
