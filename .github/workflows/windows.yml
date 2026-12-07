@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       lifecycle:
-        description: Run clean MSI install, repair, and uninstall on the disposable runner
+        description: Run the two-version MSI lifecycle suite on the disposable runner
         type: boolean
         default: false
   workflow_call:
@@ -111,18 +111,59 @@ jobs:
           $paths = git diff --name-only 'HEAD^1' HEAD -- Installer Utilities/Distribution.ps1 Utilities/DistributionCommon.ps1 Tests/DistributionLifecycle.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Could not compare the pull request merge commit to its base.' }
           if ($paths) { 'changed=true' | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8 }
-      - name: Exercise fresh MSI install, repair, and uninstall
+      - name: Qualify version-only rebuild and two-version MSI lifecycle
         id: lifecycle
         if: steps.installer.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.lifecycle && !inputs.release)
         env:
           VERSION: ${{ steps.version.outputs.value }}
-        run: ./Tests/DistributionLifecycle.ps1 -CurrentMsi "out/packages/LightHostModern-$env:VERSION-Setup.msi" -OutputDirectory out/msi-lifecycle -DisposableComputerName $env:COMPUTERNAME
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          $release = [version]$env:VERSION
+          $original = "out/packages/LightHostModern-$release-Setup.msi"
+          if ($release.Build -lt 65535) {
+            $alternate = [version]::new($release.Major, $release.Minor, $release.Build + 1)
+          } elseif ($release.Minor -lt 255) {
+            $alternate = [version]::new($release.Major, $release.Minor + 1, 0)
+          } elseif ($release.Major -lt 255) {
+            $alternate = [version]::new($release.Major + 1, 0, 0)
+          } else {
+            $alternate = [version]'255.255.65534'
+          }
+          $variantMsi = "out/lifecycle-packages/LightHostModern-$alternate-Setup.msi"
+          $versionFile = (Resolve-Path -LiteralPath VERSION).Path
+          $versionBytes = [IO.File]::ReadAllBytes($versionFile)
+          try {
+            [IO.File]::WriteAllText($versionFile, "$alternate`n")
+            cmake --build --preset windows-vs2022-release
+            if ($LASTEXITCODE -ne 0) { throw 'Incremental native version rebuild failed.' }
+            msbuild WinUI/LightHostModern.WinUI.sln -p:Configuration=Release -p:Platform=x64 -bl:out/logs/winui-lifecycle-build.binlog
+            if ($LASTEXITCODE -ne 0) { throw 'Incremental WinUI version rebuild failed.' }
+            $stage = Join-Path $PWD 'out/lifecycle-stage'
+            cmake --install out/build/windows-vs2022 --config Release --component Runtime --prefix $stage
+            if ($LASTEXITCODE -ne 0) { throw 'Alternate native staging failed.' }
+            msbuild WinUI/LightHostModern.WinUI/LightHostModern.WinUI.vcxproj -t:StageRuntime -p:Configuration=Release -p:Platform=x64 "-p:RuntimeStage=$stage" -bl:out/logs/winui-lifecycle-stage.binlog
+            if ($LASTEXITCODE -ne 0) { throw 'Alternate WinUI staging failed.' }
+            ./Utilities/Distribution.ps1 -Mode Build -Stage $stage -OutputDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
+            ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
+            ./Tests/DistributionInspection.ps1 -PackageDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
+          } finally {
+            [IO.File]::WriteAllBytes($versionFile, $versionBytes)
+          }
+          $previousMsi = $variantMsi
+          $currentMsi = $original
+          if ($release -lt $alternate) {
+            $previousMsi = $original
+            $currentMsi = $variantMsi
+          }
+          ./Tests/DistributionLifecycle.ps1 -PreviousMsi $previousMsi -CurrentMsi $currentMsi -OutputDirectory out/msi-lifecycle -DisposableComputerName $env:COMPUTERNAME
       - name: Upload MSI lifecycle logs
         if: always() && steps.lifecycle.outcome != '' && steps.lifecycle.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi-lifecycle-${{ github.run_attempt }}
-          path: out/msi-lifecycle/
+          path: |
+            out/msi-lifecycle/**/*.log
+            out/msi-lifecycle/inputs.json
           if-no-files-found: ignore
       - name: Upload unsigned packages
         if: "!inputs.release"
