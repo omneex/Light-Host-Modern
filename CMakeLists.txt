@@ -430,6 +430,8 @@ if(BUILD_TESTING)
         DISCOVERY_MODE PRE_TEST
         PROPERTIES LABELS "unit" TIMEOUT 100
                    ENVIRONMENT "LIGHTHOST_WORKER_FIXTURE=$<TARGET_FILE:LightHostModernWorkerFixture>")
+    # Opt-in isolated real-plugin probe invoked per module by Tests/IsolatedRealPluginTests.ps1.
+    # Stays EXCLUDE_FROM_ALL without catch_discover_tests to keep CTest self-contained and preserve its JSON CLI contract.
     add_executable(LightHostModernIsolatedRealPluginTests EXCLUDE_FROM_ALL Tests/IsolatedRealPluginTests.cpp)
     target_link_libraries(LightHostModernIsolatedRealPluginTests PRIVATE LightHostModernCore)
     target_include_directories(LightHostModernIsolatedRealPluginTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
