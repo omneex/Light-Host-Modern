@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "LightHostVersion.h"
 #include "DialogPresentation.h"
 #include "HoverHelp.h"
 #include "VisualPreferences.h"
@@ -51,7 +52,7 @@ namespace
     constexpr wchar_t GITHUB_REPOSITORY_URL[] = L"https://github.com/heide-oficial/Light-Host-Modern";
     constexpr wchar_t GITHUB_SHOWCASE_URL[] = L"https://github.com/heide-oficial/Light-Host-Modern/issues/new?title=%5BSHOWCASE%20VIDEO%5D%20Video%20title%20here&labels=showcase%20video&body=Here%27s%20my%20video%20showcasing%20or%20featuring%20the%20app%3A%20%5BINSERT%20LINK%20HERE%5D";
     constexpr wchar_t KOFI_URL[] = L"https://ko-fi.com/heide_oficial";
-    constexpr wchar_t APP_VERSION[] = L"2.0.0";
+    constexpr wchar_t APP_VERSION[] = LIGHTHOST_VERSION_WIDE;
     constexpr double COMPACT_CONTENT_MAX_WIDTH = 1000.0;
     std::string toLower(std::string value)
     {

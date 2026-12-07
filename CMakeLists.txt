@@ -1,6 +1,20 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(LightHostModern VERSION 2.0.0 LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" LIGHTHOST_VERSION_TEXT)
+if(NOT LIGHTHOST_VERSION_TEXT MATCHES "^((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))\n?$")
+    message(FATAL_ERROR "VERSION must contain one stable X.Y.Z version.")
+endif()
+set(LIGHTHOST_VERSION "${CMAKE_MATCH_1}")
+if(CMAKE_MATCH_2 GREATER 255 OR CMAKE_MATCH_3 GREATER 255 OR CMAKE_MATCH_4 GREATER 65535)
+    message(FATAL_ERROR "VERSION exceeds Windows Installer limits (255.255.65535).")
+endif()
+
+project(LightHostModern VERSION "${LIGHTHOST_VERSION}" LANGUAGES C CXX)
+
+set(LIGHTHOST_VERSION_WINDOWS "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+configure_file(Source/LightHostVersion.h.in generated/LightHostVersion.h @ONLY)
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 if(NOT WIN32)
     message(FATAL_ERROR "LightHostModern is now maintained as a Windows-only application.")
@@ -436,7 +450,7 @@ if(BUILD_TESTING)
             LightHostModernScanner LightHostModernLauncher)
         add_test(NAME updater-helper-launch-authority COMMAND LightHostModernUpdateHelperAuthorityTests
             "$<TARGET_FILE:LightHostModern>" "$<TARGET_FILE:LightHostModernUpdateHelper>"
-            "$<TARGET_FILE_DIR:LightHostModern>/WinUI/x64/$<CONFIG>/LightHostModern.WinUI/LightHostModernWinUI.exe"
+            "${CMAKE_CURRENT_SOURCE_DIR}/WinUI/x64/$<CONFIG>/LightHostModern.WinUI/LightHostModernWinUI.exe"
             "$<TARGET_FILE:LightHostModernScanner>" "$<TARGET_FILE:LightHostModernLauncher>")
         set_tests_properties(updater-helper-launch-authority PROPERTIES TIMEOUT 85)
     endif()
@@ -512,18 +526,25 @@ target_link_libraries(LightHostModern
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
 
-if(MSVC)
-    set(LIGHTHOST_WINUI_TARGET_DIR
-        "$<TARGET_FILE_DIR:LightHostModern>/WinUI/x64/$<CONFIG>/LightHostModern.WinUI")
+install(TARGETS LightHostModern LightHostModernScanner LightHostModernWorker
+    LightHostModernUpdateHelper LightHostModernLauncher
+    RUNTIME DESTINATION . COMPONENT Runtime CONFIGURATIONS Release)
+install(FILES license DESTINATION . RENAME LICENSE COMPONENT Runtime)
+install(FILES THIRD-PARTY-NOTICES.txt DESTINATION . COMPONENT Runtime)
+install(DIRECTORY ThirdParty/Licenses/ DESTINATION Licenses COMPONENT Runtime)
 
-    # Staging must also run when only WinUI changed and the host does not relink.
-    # CMP0112 (NEW through cmake_minimum_required) makes TARGET_FILE_DIR a
-    # directory query, so this prerequisite does not create a target cycle.
-    add_custom_target(LightHostModernStageWinUI
-        COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utilities/WinUI Output.ps1" -Mode Stage -Platform x64 -Configuration $<CONFIG>
-            -Destination "${LIGHTHOST_WINUI_TARGET_DIR}"
-        COMMENT "Verifying and staging the current WinUI shell"
-        VERBATIM)
-    add_dependencies(LightHostModern LightHostModernStageWinUI)
+if(MSVC)
+    # Use the redist for the Visual Studio toolchain and target architecture.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    foreach(crt IN ITEMS msvcp140.dll vcruntime140.dll vcruntime140_1.dll)
+        if(NOT EXISTS "${MSVC_CRT_DIR}/${crt}")
+            message(FATAL_ERROR "Missing ${crt}. Install the Visual Studio x64 C++ redistributable files.")
+        endif()
+    endforeach()
+    file(GLOB lighthost_crt "${MSVC_CRT_DIR}/*.dll")
+    install(PROGRAMS ${lighthost_crt} DESTINATION . COMPONENT Runtime CONFIGURATIONS Release)
+    # The shell is launched from its own directory and resolves its own DLLs.
+    install(PROGRAMS ${lighthost_crt}
+        DESTINATION WinUI/x64/Release/LightHostModern.WinUI COMPONENT Runtime CONFIGURATIONS Release)
 endif()

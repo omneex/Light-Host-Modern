@@ -12,6 +12,7 @@
 #include <thread>
 #include "BoundedInput.h"
 #include "UpdateContract.h"
+#include "LightHostVersion.h"
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -161,7 +162,7 @@ inline std::string fetchLatest(HANDLE cancel)
     const auto ready = [&] { require(!cancelled(cancel) && Clock::now() < deadline); };
     ready();
     Internet session, connection;
-    session.value = WinHttpOpen(L"LightHostModern/2.0.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    session.value = WinHttpOpen(L"LightHostModern/" LIGHTHOST_VERSION_WIDE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     require(session.value != nullptr);
     require(WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000) != FALSE);

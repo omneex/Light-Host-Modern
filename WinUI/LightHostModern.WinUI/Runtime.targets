@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <LightHostVersionFile>$(MSBuildThisFileDirectory)..\..\VERSION</LightHostVersionFile>
+    <LightHostVersionHeaderTemplate>$(MSBuildThisFileDirectory)..\..\Source\LightHostVersion.h.in</LightHostVersionHeaderTemplate>
+    <LightHostManifestTemplate>$(MSBuildThisFileDirectory)app.manifest.in</LightHostManifestTemplate>
+  </PropertyGroup>
+
+  <Target Name="ValidateLightHostPackages" BeforeTargets="PrepareForBuild;StageRuntime">
+    <Error Condition="!Exists('%(LightHostRequiredImport.Identity)')"
+           Text="Missing NuGet build import '%(LightHostRequiredImport.Identity)'. Run MSBuild on WinUI\LightHostModern.WinUI.sln with -t:Restore -p:RestorePackagesConfig=true." />
+  </Target>
+
+  <Target Name="GenerateLightHostWinUIVersion"
+          BeforeTargets="PrepareForBuild"
+          Inputs="$(LightHostVersionFile);$(LightHostVersionHeaderTemplate);$(LightHostManifestTemplate);$(MSBuildThisFileFullPath)"
+          Outputs="$(IntDir)LightHostVersion.h;$(IntDir)app.manifest">
+    <Error Condition="!Exists('$(LightHostVersionFile)')" Text="Root VERSION file is missing." />
+    <PropertyGroup>
+      <_LightHostVersionText>$([System.IO.File]::ReadAllText('$(LightHostVersionFile)'))</_LightHostVersionText>
+      <_LightHostVersionMatch>$([System.Text.RegularExpressions.Regex]::IsMatch('$(_LightHostVersionText)', '\A(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,4})(?:\r?\n)?\z'))</_LightHostVersionMatch>
+    </PropertyGroup>
+    <Error Condition="'$(_LightHostVersionMatch)' != 'True'" Text="VERSION must contain one stable X.Y.Z version within Windows Installer limits (255.255.65535)." />
+    <PropertyGroup>
+      <_LightHostVersion>$(_LightHostVersionText.Trim())</_LightHostVersion>
+      <_LightHostMajor>$([System.Version]::Parse('$(_LightHostVersion)').Major)</_LightHostMajor>
+      <_LightHostMinor>$([System.Version]::Parse('$(_LightHostVersion)').Minor)</_LightHostMinor>
+      <_LightHostPatch>$([System.Version]::Parse('$(_LightHostVersion)').Build)</_LightHostPatch>
+      <_LightHostVersionHeader>$([System.IO.File]::ReadAllText('$(LightHostVersionHeaderTemplate)').Replace('@LIGHTHOST_VERSION@', '$(_LightHostVersion)').Replace('@LIGHTHOST_VERSION_WINDOWS@', '$(_LightHostMajor),$(_LightHostMinor),$(_LightHostPatch),0'))</_LightHostVersionHeader>
+      <_LightHostManifest>$([System.IO.File]::ReadAllText('$(LightHostManifestTemplate)').Replace('@VERSION_WINDOWS@', '$(_LightHostVersion).0'))</_LightHostManifest>
+    </PropertyGroup>
+    <Error Condition="$(_LightHostMajor) &gt; 255 or $(_LightHostMinor) &gt; 255 or $(_LightHostPatch) &gt; 65535"
+           Text="VERSION exceeds Windows Installer limits (255.255.65535)." />
+    <MakeDir Directories="$(IntDir)" />
+    <WriteLinesToFile File="$(IntDir)LightHostVersion.h"
+                      Lines="$(_LightHostVersionHeader)"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(IntDir)app.manifest" Lines="$(_LightHostManifest)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
+  <Target Name="StageRuntime">
+    <Error Condition="'$(Configuration)|$(Platform)' != 'Release|x64'" Text="StageRuntime requires Release x64 output." />
+    <Error Condition="'$(RuntimeStage)' == ''" Text="Set RuntimeStage to the shared staging directory." />
+    <PropertyGroup>
+      <_WinUIStage>$([MSBuild]::NormalizeDirectory('$(RuntimeStage)', 'WinUI', 'x64', 'Release', 'LightHostModern.WinUI'))</_WinUIStage>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(TargetPath)') or !Exists('$(OutDir)Microsoft.WindowsAppRuntime.dll') or !Exists('$(OutDir)Microsoft.UI.Xaml.dll') or !Exists('$(OutDir)resources.pri') or !Exists('$(OutDir)MainWindow.xbf')"
+           Text="Build the self-contained WinUI solution before invoking StageRuntime." />
+    <ItemGroup>
+      <_WinUIAssets Include="$(OutDir)Assets\**\*.png;$(OutDir)Assets\**\*.ico" />
+      <_WinUILocales Include="$(OutDir)Locales\*.json" />
+      <_WinUIRuntime Include="$(OutDir)$(TargetFileName);$(OutDir)RestartAgent.exe;$(OutDir)**\*.dll;$(OutDir)**\*.pri;$(OutDir)**\*.xbf;$(OutDir)**\*.mui"
+                     Exclude="$(IntDir)**\*;$(OutDir)AppX\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WinUIAssets)"
+          DestinationFiles="@(_WinUIAssets->'$(_WinUIStage)Assets\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_WinUILocales)"
+          DestinationFolder="$(_WinUIStage)Locales"
+          SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_WinUIRuntime)"
+          DestinationFiles="@(_WinUIRuntime->'$(_WinUIStage)%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>
