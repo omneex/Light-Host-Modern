@@ -48,5 +48,23 @@ int main()
         require(registry.find("running")->state == OperationState::failed, "Shutdown lost running result");
         require(registry.accept("new", "a").error == "shutting_down", "Shutdown accepted new effect");
     });
+    runner.run("quit-grace lookup returns retained operations, rejects conflicts, and refuses fresh IDs", [&] {
+        OperationRegistry registry([&] { return clock; });
+        require(registry.accept("done", "cmd-a").inserted, "Initial operation was not admitted");
+        require(registry.start("done"), "Initial operation did not start");
+        registry.finish("done", "{\"status\":\"ok\"}", true);
+
+        const auto replay = registry.lookup("done", "cmd-a");
+        require(!replay.inserted && replay.error.empty() && replay.record && replay.record->state == OperationState::completed
+            && replay.record->response == "{\"status\":\"ok\"}", "Quit-grace lookup did not return retained completed record");
+
+        const auto conflict = registry.lookup("done", "cmd-b");
+        require(!conflict.inserted && conflict.error == "request_id_conflict" && !conflict.record,
+            "Quit-grace lookup did not reject conflicting content");
+
+        const auto fresh = registry.lookup("fresh", "cmd-a");
+        require(!fresh.inserted && fresh.error == "shutting_down" && !fresh.record && !registry.find("fresh"),
+            "Quit-grace lookup admitted or recorded a fresh mutation ID");
+    });
     return runner.result();
 }
