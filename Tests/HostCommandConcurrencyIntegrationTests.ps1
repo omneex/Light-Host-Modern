@@ -76,11 +76,13 @@ try {
         }
     } finally { $unacknowledged.Dispose() }
 
-    $watch.Restart()
-    $quit = Send-HostRequest $pipe 'quit-host' -Session $initial.hostSession -TimeoutMs 1000
-    if ($quit.status -ne 'operation') { throw 'Quit command did not return an operation envelope.' }
+    $quitGraceGate = Join-Path $profileRoot "$profile/hold-quit-grace"
+    [IO.File]::WriteAllText($quitGraceGate, '')
     $quitStatusPipe = $null
     try {
+        $watch.Restart()
+        $quit = Send-HostRequest $pipe 'quit-host' -Session $initial.hostSession -TimeoutMs 1000
+        if ($quit.status -ne 'operation') { throw 'Quit command did not return an operation envelope.' }
         while ($true) {
             $candidatePipe = Open-CommandPipe 2000
             $statusWire = [Text.Encoding]::UTF8.GetBytes((@{
@@ -140,6 +142,7 @@ try {
         $receipt = [Text.Encoding]::UTF8.GetBytes('received')
         $quitStatusPipe.WriteAsync($receipt, 0, $receipt.Length).Wait(1000) | Out-Null
     } finally {
+        Remove-Item -LiteralPath $quitGraceGate -ErrorAction SilentlyContinue
         if ($quitStatusPipe) { $quitStatusPipe.Dispose() }
     }
     if (!$hostProcess.WaitForExit(2500)) { throw 'Idle or unacknowledged connections delayed shutdown.' }

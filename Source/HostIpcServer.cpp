@@ -211,6 +211,13 @@ void HostIpcServer::timerCallback()
 {
     if (quitRequested.load(std::memory_order_acquire))
     {
+        const auto& profile = lightHostModern::RuntimeProfile::current();
+        if (profile.test)
+        {
+            std::error_code error;
+            if (std::filesystem::exists(profile.directory / L"hold-quit-grace", error) && !error)
+                return;
+        }
         if (quitAcknowledged.load() || GetTickCount64() >= quitDeadline)
             JUCEApplication::getInstance()->quit();
         return;

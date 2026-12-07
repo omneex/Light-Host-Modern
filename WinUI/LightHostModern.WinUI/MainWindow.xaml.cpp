@@ -1760,7 +1760,7 @@ namespace winrt::LightHostModernWinUI::implementation
             enableDialogBackgroundDefocus(dialog);sizeDialogToViewport(dialog,RootLayout(),0.65);
             const auto choice=co_await lightHostModern::ui::showAppDialog(dialog);
             updateChoiceOpen=false;
-            if(windowClosing)co_return;
+            if(closeMutationsFrozen())co_return;
             if(choice==ContentDialogResult::Primary)downloadAndInstallUpdateAsync();
             else if(choice==ContentDialogResult::Secondary) {
                 const auto& url=updateService->latest.artifactUrl.empty()?updateService->latest.releaseUrl:updateService->latest.artifactUrl;
@@ -4584,7 +4584,7 @@ namespace winrt::LightHostModernWinUI::implementation
                 databasePaths = lightHostModern::ui::ScanPathsDialog::createPane(RootLayout(), localization, pluginScanPaths,
                     [] { return pickFolderPath(); },
                     [weak = get_weak()](const std::vector<std::string>& paths) {
-                        if (auto owner = weak.get(); owner && !owner->windowClosing) {
+                        if (auto owner = weak.get(); owner && !owner->closeMutationsFrozen()) {
                             lightHostModern::ipc::JsonArray saved;
                             lightHostModern::ipc::JsonArray optional;
                             std::set<std::string> retainedOptional;
@@ -5414,13 +5414,21 @@ namespace winrt::LightHostModernWinUI::implementation
         bool saved = true;
         try { if (operatingPresenter) saved = co_await operatingPresenter->flushPending(normalCloseDeadline); }
         catch (...) { saved = false; }
+        while (saved && (!commandIntents.empty() || commandInProgress || snapshotInProgress)
+            && GetTickCount64() < normalCloseDeadline)
+        {
+            co_await winrt::resume_after(std::chrono::milliseconds(10));
+            co_await ui;
+        }
+        if (!commandIntents.empty() || commandInProgress || snapshotInProgress)
+            saved = false;
         pendingNormalClose = false;
         normalCloseDeadline = 0;
         if (windowClosing) co_return;
         if (!saved)
         {
             restoreInput();
-            showNotification(localization.translatedSource(L"Pending chain edits could not be sent. A local recovery copy was kept. Try closing again after reconnecting.").c_str());
+            showNotification(localization.translatedSource(L"Pending changes could not be sent. The window remains open. Try closing again after reconnecting.").c_str());
             co_return;
         }
         if (!closeQuitsHost)

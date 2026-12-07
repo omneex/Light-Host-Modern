@@ -51,6 +51,8 @@ public static class LifetimeWindow {
   }
 }
 '@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 function UI([string[]]$Arguments) {
     $result=& winapp ui @Arguments -a $script:uiProcess.Id --json
     if ($LASTEXITCODE -ne 0) { throw "UI command failed: $result" }
@@ -171,8 +173,6 @@ function Wait-CloseNotice([string]$Expected) {
 }
 try {
     if ($QuitRequestsOnly) {
-        Add-Type -AssemblyName UIAutomationClient
-        Add-Type -AssemblyName UIAutomationTypes
         Start-Host
         Scenario 'Native close-to-tray keeps the host alive' {
             Mutate 'set-close-behavior' @('tray')
