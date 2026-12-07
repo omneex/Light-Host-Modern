@@ -44,6 +44,7 @@ public:
         entries.push_back(ticket);bytes+=size;return ticket;
     }
     bool ready(Ticket const& ticket) const { return !entries.empty() && entries.front()==ticket; }
+    bool empty() const { return entries.empty(); }
     bool pending(std::string const& key) const { return std::any_of(entries.begin(),entries.end(),[&](auto const& entry){return entry->key==key;}); }
     void release(Ticket const& ticket)
     {

@@ -72,6 +72,17 @@ public:
         prune();
         return {true, {}, std::move(record)};
     }
+    Admission lookup(const std::string& id, const std::string& content)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        prune();
+        if (const auto found = records.find(id); found != records.end())
+        {
+            if (found->second.content != content) return {false, "request_id_conflict", {}};
+            return {false, {}, found->second};
+        }
+        return {false, "shutting_down", {}};
+    }
     std::optional<Record> find(const std::string& id)
     {
         std::lock_guard<std::mutex> lock(mutex);

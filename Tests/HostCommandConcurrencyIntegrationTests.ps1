@@ -70,13 +70,83 @@ try {
         if ((Wait-HostOperation $pipe $replay).status -ne 'ok' -or (Send-HostRequest $pipe 'snapshot').globalMuted) {
             throw 'Mutations did not run in admission order or a retry reapplied an earlier mutation.'
         }
+        $confirmedStatus = Send-HostRequest $pipe 'operation-status' @($firstId, $initial.hostSession) -TimeoutMs 1000
+        if ($confirmedStatus.status -ne 'operation' -or $confirmedStatus.operationState -ne 'completed' -or $confirmedStatus.result.status -ne 'ok') {
+            throw 'Confirmed mutation did not expose a terminal operation-status result before quit.'
+        }
+    } finally { $unacknowledged.Dispose() }
 
+    $quitGraceGate = Join-Path $profileRoot "$profile/hold-quit-grace"
+    [IO.File]::WriteAllText($quitGraceGate, '')
+    $quitStatusPipe = $null
+    try {
         $watch.Restart()
         $quit = Send-HostRequest $pipe 'quit-host' -Session $initial.hostSession -TimeoutMs 1000
-        if ((Wait-HostOperation $pipe $quit).status -ne 'ok') { throw 'Normal quit did not deliver its own result.' }
-        if (!$hostProcess.WaitForExit(2500)) { throw 'Idle or unacknowledged connections delayed shutdown.' }
-        $quitMs = $watch.ElapsedMilliseconds
-    } finally { $unacknowledged.Dispose() }
+        if ($quit.status -ne 'operation') { throw 'Quit command did not return an operation envelope.' }
+        while ($true) {
+            $candidatePipe = Open-CommandPipe 2000
+            $statusWire = [Text.Encoding]::UTF8.GetBytes((@{
+                version=5; id=[guid]::NewGuid().ToString('N'); hostSession=$initial.hostSession
+                command='operation-status'; args=@($quit.operationId, $initial.hostSession)
+            } | ConvertTo-Json -Compress))
+            if (!$candidatePipe.WriteAsync($statusWire, 0, $statusWire.Length).Wait(1500)) {
+                $candidatePipe.Dispose(); throw 'Quit operation-status write timed out.'
+            }
+            $stream = [IO.MemoryStream]::new()
+            $buffer = [byte[]]::new(16384)
+            do {
+                $read = $candidatePipe.ReadAsync($buffer, 0, $buffer.Length)
+                if (!$read.Wait(1500) -or $read.Result -eq 0) {
+                    $stream.Dispose(); $candidatePipe.Dispose(); throw 'Quit operation-status read failed.'
+                }
+                $stream.Write($buffer, 0, $read.Result)
+            } while (!$candidatePipe.IsMessageComplete)
+            $quitStatus = [Text.Encoding]::UTF8.GetString($stream.ToArray()) | ConvertFrom-Json
+            $stream.Dispose()
+            if ($quitStatus.status -eq 'operation' -and $quitStatus.operationState -eq 'completed') {
+                if ($quitStatus.result.status -ne 'ok') { $candidatePipe.Dispose(); throw 'Normal quit did not deliver its own result.' }
+                $quitStatusPipe = $candidatePipe
+                break
+            }
+            $receipt = [Text.Encoding]::UTF8.GetBytes('received')
+            $candidatePipe.WriteAsync($receipt, 0, $receipt.Length).Wait(1000) | Out-Null
+            $candidatePipe.Dispose()
+            Start-Sleep -Milliseconds 15
+        }
+
+        $snapAtQuitGrace = Send-HostRequest $pipe 'snapshot' -TimeoutMs 1000
+        if ($snapAtQuitGrace.globalMuted) { throw 'Expected globalMuted to remain false entering quit grace.' }
+
+        $graceReplay = Send-HostRequest $pipe 'set-global-mute' @($true) -Session $initial.hostSession -RequestId $firstId -TimeoutMs 1000
+        if ($graceReplay.status -ne 'operation' -or $graceReplay.operationId -ne $firstId -or $graceReplay.operationState -ne 'completed' -or $graceReplay.result.status -ne 'ok') {
+            throw 'Quit grace did not return the retained completed result for the duplicate mutation.'
+        }
+        $snapDuringGrace = Send-HostRequest $pipe 'snapshot' -TimeoutMs 1000
+        if ($snapDuringGrace.globalMuted -or $snapDuringGrace.chainVersion -ne $snapAtQuitGrace.chainVersion) {
+            throw 'Duplicate mutation executed again during quit grace.'
+        }
+        $graceConflict = Send-HostRequest $pipe 'set-global-mute' @($false) -Session $initial.hostSession -RequestId $firstId -TimeoutMs 1000
+        if ($graceConflict.status -ne 'error' -or $graceConflict.error.code -ne 'request_id_conflict') {
+            throw 'Quit grace did not preserve request_id_conflict for mismatched content.'
+        }
+        $freshId = [guid]::NewGuid().ToString('N')
+        $graceFresh = Send-HostRequest $pipe 'set-global-mute' @($true) -Session $initial.hostSession -RequestId $freshId -TimeoutMs 1000
+        if ($graceFresh.status -ne 'error' -or $graceFresh.error.code -ne 'shutting_down') {
+            throw 'Quit grace did not reject a fresh mutation ID with shutting_down.'
+        }
+        $freshStatus = Send-HostRequest $pipe 'operation-status' @($freshId, $initial.hostSession) -TimeoutMs 1000
+        if ($freshStatus.status -ne 'error' -or $freshStatus.error.code -ne 'operation_unknown') {
+            throw 'Fresh mutation ID during quit grace created an operation record.'
+        }
+
+        $receipt = [Text.Encoding]::UTF8.GetBytes('received')
+        $quitStatusPipe.WriteAsync($receipt, 0, $receipt.Length).Wait(1000) | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $quitGraceGate -ErrorAction SilentlyContinue
+        if ($quitStatusPipe) { $quitStatusPipe.Dispose() }
+    }
+    if (!$hostProcess.WaitForExit(2500)) { throw 'Idle or unacknowledged connections delayed shutdown.' }
+    $quitMs = $watch.ElapsedMilliseconds
 
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     [ordered]@{status='passed';commandResponseMs=$helloMs;shutdownMs=$quitMs;maximumCommandInstances=4;audioOpened=$false} |

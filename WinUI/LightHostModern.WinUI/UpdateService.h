@@ -10,6 +10,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace lightHostModern::ui
@@ -22,6 +23,16 @@ struct AvailableUpdate
     std::string signedManifest, signature;
 };
 
+struct CheckEnvironment
+{
+    std::filesystem::path shellPath;
+    RuntimeProfile profile;
+    std::filesystem::path metadataFile;
+    const update::TrustedUpdateKey* trustKeys = update::trustedUpdateKeys.data();
+    size_t trustKeyCount = update::trustedUpdateKeys.size();
+    std::optional<update::Distribution> distributionOverride;
+};
+
 class UpdateService : public std::enable_shared_from_this<UpdateService>
 {
     struct UpdateAuthority
@@ -30,6 +41,7 @@ class UpdateService : public std::enable_shared_from_this<UpdateService>
         std::shared_ptr<const ipc::PipePeer> peer;
         std::wstring pipe, helperDigest;
         std::string session;
+        RuntimeProfile profile;
     };
 public:
     AvailableUpdate latest;
@@ -82,16 +94,21 @@ public:
     winrt::Windows::Foundation::IAsyncAction checkAsync(std::wstring currentVersion, std::wstring pipe,
         std::string session, std::shared_ptr<const ipc::PipePeer> peer)
     {
+        co_await checkWithEnvironmentAsync(std::move(currentVersion), std::move(pipe), std::move(session), std::move(peer),
+            CheckEnvironment{update::processPath(GetCurrentProcess()), RuntimeProfile::current(), {},
+                update::trustedUpdateKeys.data(), update::trustedUpdateKeys.size(), std::nullopt});
+    }
+    winrt::Windows::Foundation::IAsyncAction checkWithEnvironmentAsync(std::wstring currentVersion, std::wstring pipe,
+        std::string session, std::shared_ptr<const ipc::PipePeer> peer, CheckEnvironment environment)
+    {
         auto lifetime = shared_from_this(); winrt::apartment_context ui;
         co_await winrt::resume_background();
-        update::require(peer && !session.empty(), "process_mismatch");
-        const auto paths = update::resolveUpdatePaths(update::processPath(GetCurrentProcess()), RuntimeProfile::current().test);
-        update::verifyUpdateHost(paths, peer->process.get(), peer->created);
-        const auto distribution = paths.distribution;
         std::unique_ptr<update::Input> source;
-        const auto& profile = RuntimeProfile::current();
-        const auto testMetadata = profile.directory / L"Temp" / L"update-fixture.json";
-        const bool fixture = profile.test && std::filesystem::is_regular_file(testMetadata);
+        const auto& profile = environment.profile;
+        const auto testMetadata = !environment.metadataFile.empty() ? environment.metadataFile
+            : (profile.directory / L"Temp" / L"update-fixture.json");
+        const bool fixture = !environment.metadataFile.empty()
+            || (profile.test && std::filesystem::is_regular_file(testMetadata));
         if (fixture) source = std::make_unique<update::FileInput>(testMetadata);
         else source = std::make_unique<update::HttpInput>(L"https://api.github.com/repos/heide-oficial/Light-Host-Modern/releases/latest");
         std::string body; std::array<char, 16384> buffer{};
@@ -108,17 +125,22 @@ public:
         if (fixture)
         {
             currentVersion = json.GetNamedString(L"reportedCurrentVersion", winrt::hstring(currentVersion));
-            const auto candidatePath = std::filesystem::path(std::wstring(json.GetNamedString(L"localPackage", L"")));
-            update::require(candidatePath.is_absolute(), "metadata_invalid");
-            fixtureSource = std::filesystem::weakly_canonical(candidatePath);
-            const auto relative = fixtureSource.lexically_relative(std::filesystem::weakly_canonical(profile.directory / L"Temp"));
-            update::require(!relative.empty() && *relative.begin() != L".." && !relative.is_absolute(), "metadata_invalid");
+            const auto localPackage = std::wstring(json.GetNamedString(L"localPackage", L""));
+            if (!localPackage.empty())
+            {
+                const auto candidatePath = std::filesystem::path(localPackage);
+                update::require(candidatePath.is_absolute(), "metadata_invalid");
+                fixtureSource = std::filesystem::weakly_canonical(candidatePath);
+                const auto fixtureRoot = !environment.metadataFile.empty() ? environment.metadataFile.parent_path()
+                    : (profile.directory / L"Temp");
+                const auto relative = fixtureSource.lexically_relative(std::filesystem::weakly_canonical(fixtureRoot));
+                update::require(!relative.empty() && *relative.begin() != L".." && !relative.is_absolute(), "metadata_invalid");
+            }
             const auto delay = json.GetNamedNumber(L"chunkDelayMs", 0);
             update::require(delay >= 0 && delay <= 50 && std::floor(delay) == delay, "metadata_invalid");
             fixtureDelay = static_cast<unsigned>(delay);
         }
         AvailableUpdate candidate;
-        std::wstring expectedHelperDigest;
         candidate.version = json.GetNamedString(L"tag_name", L"");
         candidate.releaseUrl = json.GetNamedString(L"html_url", L"");
         const auto releaseVersion = update::parseVersion(candidate.version), current = update::parseVersion(currentVersion);
@@ -126,64 +148,80 @@ public:
         candidate.available = releaseVersion && current && *releaseVersion > *current
             && candidate.releaseUrl == releaseBase + candidate.version && !json.GetNamedBoolean(L"draft", false)
             && !json.GetNamedBoolean(L"prerelease", false);
-        candidate.artifact.distribution = distribution;
+        std::shared_ptr<UpdateAuthority> authority;
         if (candidate.available)
         {
-            for (const auto& value : json.GetNamedArray(L"assets", ipc::JsonArray{}))
+            try
             {
-                if (value.ValueType() != ipc::JsonValueType::Object) continue;
-                const auto asset = value.GetObject();
-                if (!update::artifactNameAllowed(distribution, candidate.version, std::wstring(asset.GetNamedString(L"name", L"")))) continue;
-                try {
-                auto& artifact = candidate.artifact;
-                artifact.name = asset.GetNamedString(L"name"); artifact.version = candidate.version;
-                artifact.url = asset.GetNamedString(L"browser_download_url", L"");
-                const auto size = asset.GetNamedNumber(L"size", 0);
-                update::require(std::isfinite(size) && size > 0 && size <= update::maximumPackageBytes && std::floor(size) == size, "size_mismatch");
-                artifact.bytes = static_cast<uint64_t>(size);
-                const auto digest = asset.GetNamedValue(L"digest", ipc::JsonValue::CreateNullValue());
-                if (digest.ValueType() == ipc::JsonValueType::String) artifact.digest = digest.GetString();
-                artifact.validate(); candidate.artifactUrl = artifact.url;
-                } catch (...) { candidate.artifactUrl.clear(); }
-                break;
+                update::require(peer && !pipe.empty() && !session.empty(), "process_mismatch");
+                auto paths = update::resolveUpdatePaths(environment.shellPath, profile.test);
+                if (environment.distributionOverride) paths.distribution = *environment.distributionOverride;
+                update::verifyUpdateHost(paths, peer->process.get(), peer->created);
+                const auto distribution = paths.distribution;
+                candidate.artifact.distribution = distribution;
+                for (const auto& value : json.GetNamedArray(L"assets", ipc::JsonArray{}))
+                {
+                    if (value.ValueType() != ipc::JsonValueType::Object) continue;
+                    const auto asset = value.GetObject();
+                    if (!update::artifactNameAllowed(distribution, candidate.version, std::wstring(asset.GetNamedString(L"name", L"")))) continue;
+                    try {
+                    auto& artifact = candidate.artifact;
+                    artifact.name = asset.GetNamedString(L"name"); artifact.version = candidate.version;
+                    artifact.url = asset.GetNamedString(L"browser_download_url", L"");
+                    const auto size = asset.GetNamedNumber(L"size", 0);
+                    update::require(std::isfinite(size) && size > 0 && size <= update::maximumPackageBytes && std::floor(size) == size, "size_mismatch");
+                    artifact.bytes = static_cast<uint64_t>(size);
+                    const auto digest = asset.GetNamedValue(L"digest", ipc::JsonValue::CreateNullValue());
+                    if (digest.ValueType() == ipc::JsonValueType::String) artifact.digest = digest.GetString();
+                    artifact.validate(); candidate.artifactUrl = artifact.url;
+                    } catch (...) { candidate.artifactUrl.clear(); }
+                    break;
+                }
+                // GitHub availability is independent of eligibility for unattended file
+                // replacement. Authenticate exact manifest bytes using embedded roots.
+                if(!candidate.artifactUrl.empty()) {
+                    update::require(environment.trustKeys && environment.trustKeyCount > 0,"signature_untrusted");
+                    update::require(distribution!=update::Distribution::portable||!paths.portableRoot.empty(),"portable_migration_required");
+                    update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
+                    auto expectedHelperDigest = update::trustedHelperDigest(paths);
+                    auto fetch=[&](const wchar_t* name,size_t limit) {
+                        std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
+                        std::unique_ptr<update::Input> input;
+                        if(fixture){update::require(!fixtureSource.empty(),"metadata_invalid");input=std::make_unique<update::FileInput>(fixtureSource.parent_path()/name);}
+                        else input=std::make_unique<update::HttpInput>(base+name);
+                        std::array<char,16384> chunk{};while(auto count=input->read(chunk.data(),chunk.size())) {
+                            update::require(count<=limit-data.size(),"metadata_invalid");data.append(chunk.data(),count);
+                        }return data;
+                    };
+                    candidate.signedManifest=fetch(L"update-manifest.json",4*1024*1024);candidate.signature=fetch(L"update-manifest.sig",16384);
+                    const auto manifest=ipc::parseObject(candidate.signedManifest);
+                    update::verifyManifestSignature(candidate.signedManifest,candidate.signature,winrt::to_string(manifest.GetNamedString(L"keyId")),
+                        environment.trustKeys,environment.trustKeyCount);
+                    update::require(manifest.GetNamedNumber(L"formatVersion")==1&&manifest.GetNamedString(L"architecture")==L"x64"
+                        &&manifest.GetNamedNumber(L"minimumLauncher")==1
+                        &&update::parseVersion(std::wstring(manifest.GetNamedString(L"version")))==releaseVersion,"metadata_invalid");
+                    bool found=false;
+                    for(const auto& value:manifest.GetNamedArray(L"artifacts")) {
+                        const auto entry=value.GetObject();if(entry.GetNamedString(L"name")!=candidate.artifact.name)continue;
+                        update::require(!found,"metadata_invalid");found=true;
+                        update::require(entry.GetNamedNumber(L"size")==double(candidate.artifact.bytes)
+                            &&update::normalizedDigest(std::wstring(entry.GetNamedString(L"digest")))==update::normalizedDigest(candidate.artifact.digest),"checksum_mismatch");
+                    }
+                    update::require(found,"artifact_mismatch");
+                    authority = std::make_shared<UpdateAuthority>(
+                        UpdateAuthority{paths, std::move(peer), std::move(pipe), std::move(expectedHelperDigest), std::move(session), profile});
+                }
+            }
+            catch (...)
+            {
+                candidate.artifactUrl.clear();
+                candidate.signedManifest.clear();
+                candidate.signature.clear();
+                authority.reset();
             }
         }
-        // GitHub availability is independent of eligibility for unattended file
-        // replacement. Authenticate exact manifest bytes using embedded roots.
-        if(!candidate.artifactUrl.empty()) {
-            try {
-                update::require(!update::trustedUpdateKeys.empty(),"signature_untrusted");
-                update::require(distribution!=update::Distribution::portable||!paths.portableRoot.empty(),"portable_migration_required");
-                update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
-                expectedHelperDigest = update::trustedHelperDigest(paths);
-                auto fetch=[&](const wchar_t* name,size_t limit) {
-                    std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
-                    std::unique_ptr<update::Input> input;
-                    if(fixture)input=std::make_unique<update::FileInput>(fixtureSource.parent_path()/name);
-                    else input=std::make_unique<update::HttpInput>(base+name);
-                    std::array<char,16384> chunk{};while(auto count=input->read(chunk.data(),chunk.size())) {
-                        update::require(count<=limit-data.size(),"metadata_invalid");data.append(chunk.data(),count);
-                    }return data;
-                };
-                candidate.signedManifest=fetch(L"update-manifest.json",4*1024*1024);candidate.signature=fetch(L"update-manifest.sig",16384);
-                const auto manifest=ipc::parseObject(candidate.signedManifest);
-                update::verifyManifestSignature(candidate.signedManifest,candidate.signature,winrt::to_string(manifest.GetNamedString(L"keyId")));
-                update::require(manifest.GetNamedNumber(L"formatVersion")==1&&manifest.GetNamedString(L"architecture")==L"x64"
-                    &&manifest.GetNamedNumber(L"minimumLauncher")==1
-                    &&update::parseVersion(std::wstring(manifest.GetNamedString(L"version")))==releaseVersion,"metadata_invalid");
-                bool found=false;
-                for(const auto& value:manifest.GetNamedArray(L"artifacts")) {
-                    const auto entry=value.GetObject();if(entry.GetNamedString(L"name")!=candidate.artifact.name)continue;
-                    update::require(!found,"metadata_invalid");found=true;
-                    update::require(entry.GetNamedNumber(L"size")==double(candidate.artifact.bytes)
-                        &&update::normalizedDigest(std::wstring(entry.GetNamedString(L"digest")))==update::normalizedDigest(candidate.artifact.digest),"checksum_mismatch");
-                }
-                update::require(found,"artifact_mismatch");
-            }catch(...) {candidate.artifactUrl.clear();candidate.signedManifest.clear();candidate.signature.clear();}
-        }
         co_await ui;
-        availableAuthority = std::make_shared<UpdateAuthority>(
-            UpdateAuthority{paths, std::move(peer), std::move(pipe), std::move(expectedHelperDigest), std::move(session)});
+        availableAuthority = std::move(authority);
         localFixture = fixtureSource; localFixtureDelay = fixtureDelay;
         latest = std::move(candidate);
     }
@@ -202,9 +240,10 @@ public:
         std::exception_ptr failure; std::string failureCode;
         try
         {
-            update::require(authority && !authority->helperDigest.empty(), "helper_identity_mismatch");
+            update::require(authority && authority->peer && !authority->pipe.empty() && !authority->session.empty(), "process_mismatch");
+            update::require(!authority->helperDigest.empty(), "helper_identity_mismatch");
             release.artifact.validate();
-            const auto& profile = RuntimeProfile::current();
+            const auto& profile = authority->profile;
             const auto parent = profile.test ? profile.directory / L"Temp" / L"Updates"
                 : profile.uiSettings().parent_path() / L"Temp" / L"Updates";
             std::filesystem::create_directories(parent);
@@ -254,7 +293,7 @@ public:
         std::exception_ptr failure; std::string failureCode;
         try
         {
-            update::require(authority && (!RuntimeProfile::current().test || artifact.distribution == update::Distribution::portable)
+            update::require(authority && (!authority->profile.test || artifact.distribution == update::Distribution::portable)
                 && !validatedPackage.empty(), "distribution_mismatch");
             update::checkCancelled(cancelled);
             co_await verifyActiveHostAsync(*authority);
@@ -354,7 +393,7 @@ private:
             arguments.insert(arguments.end(), {L"--host-pid", std::to_wstring(authority.peer->pid), L"--host-created", std::to_wstring(authority.peer->created),
                 L"--ui-pid", std::to_wstring(GetCurrentProcessId()), L"--ui-created", std::to_wstring(update::processCreation(GetCurrentProcess())),
                 L"--events", eventBase});
-        const auto& profile = RuntimeProfile::current();
+        const auto& profile = authority.profile;
         if (profile.test) arguments.insert(arguments.end(), {L"--test-profile", profile.name, L"--profile-root", profile.directory.parent_path().wstring()});
         return update::launchVerifiedUpdateHelper(authority.paths, authority.peer->process.get(),
             authority.peer->created, authority.helperDigest, operation, apply, arguments);

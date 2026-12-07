@@ -211,6 +211,13 @@ void HostIpcServer::timerCallback()
 {
     if (quitRequested.load(std::memory_order_acquire))
     {
+        const auto& profile = lightHostModern::RuntimeProfile::current();
+        if (profile.test)
+        {
+            std::error_code error;
+            if (std::filesystem::exists(profile.directory / L"hold-quit-grace", error) && !error)
+                return;
+        }
         if (quitAcknowledged.load() || GetTickCount64() >= quitDeadline)
             JUCEApplication::getInstance()->quit();
         return;
@@ -494,14 +501,19 @@ String HostIpcServer::acceptRequest(const String& json, String* terminalOperatio
     OperationRegistry::Admission admission;
     {
         std::lock_guard<std::mutex> lock(admissionMutex);
-        if (stopping.load() || quitRequested.load()) return fail("shutting_down", "Host is shutting down");
-        pendingMutations.push_back(json);
-        try { admission = operations.accept(id, std::move(serialized)); }
-        catch (...) { pendingMutations.pop_back(); throw; }
-        if (!admission.inserted) pendingMutations.pop_back();
+        if (stopping.load() || quitRequested.load())
+            admission = operations.lookup(id, serialized);
+        else
+        {
+            pendingMutations.push_back(json);
+            try { admission = operations.accept(id, std::move(serialized)); }
+            catch (...) { pendingMutations.pop_back(); throw; }
+            if (!admission.inserted) pendingMutations.pop_back();
+        }
     }
     if (!admission.error.empty())
-        return fail(admission.error.c_str(), "The operation could not be accepted");
+        return fail(admission.error.c_str(),
+            admission.error == "shutting_down" ? "Host is shutting down" : "The operation could not be accepted");
     if (admission.inserted) triggerAsyncUpdate();
     return replyToOperation(*admission.record);
 }

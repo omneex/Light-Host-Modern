@@ -1362,7 +1362,7 @@ namespace winrt::LightHostModernWinUI::implementation
         SidebarToggleButton().Click({ this, &MainWindow::SidebarToggle_Click });
         RefreshButton().Click({ this, &MainWindow::Refresh_Click });
         RetrySessionSaveButton().Click([weak = get_weak()](const auto&, const auto&) -> winrt::fire_and_forget {
-            if (auto owner = weak.get()) {
+            if (auto owner = weak.get(); owner && !owner->closeMutationsFrozen()) {
                 owner->RetrySessionSaveButton().IsEnabled(false);
                 co_await owner->sendCommand("flush-session");
                 if (!owner->windowClosing) owner->RetrySessionSaveButton().IsEnabled(true);
@@ -1424,11 +1424,12 @@ namespace winrt::LightHostModernWinUI::implementation
         HWND operatingWindow = nullptr; this->try_as<::IWindowNative>()->get_WindowHandle(&operatingWindow);
         operatingPresenter->create(RootLayout(), localization, hostConnection, operatingWindow,
             [weak=get_weak()](std::string command,bool chainPrepared)->winrt::Windows::Foundation::IAsyncOperation<bool> {
-                auto owner=weak.get();if(!owner||owner->windowClosing)co_return false;
+                auto owner=weak.get();if(!owner||owner->windowClosing||owner->quitRequestPending)co_return false;
                 if (command == "constrain-chain-spacing") { owner->ensurePage(L"Plugins");owner->operatingPresenter->applyDistancePreference();co_return true; }
                 if (command == "refresh-audio-view") { co_await owner->refreshSnapshot(true); co_return true; }
-                if (command == "show-plugin-scan") { owner->ScanForPlugins_Click(nullptr, nullptr); co_return true; }
+                if (command == "show-plugin-scan") { if (owner->closeMutationsFrozen()) co_return false; owner->ScanForPlugins_Click(nullptr, nullptr); co_return true; }
                 if(command.rfind("restart-host:",0)==0||command.rfind("factory-reset:",0)==0) {
+                    if (owner->closeMutationsFrozen()) co_return false;
                     auto reply=winrt::to_string(co_await owner->hostConnection->requestAsync(std::move(command)));
                     if (extractString(reply, "status") != "ok") {
                         if (!owner->windowClosing) owner->showNotification(ipcErrorText(reply, owner->localization).c_str());
@@ -1477,7 +1478,7 @@ namespace winrt::LightHostModernWinUI::implementation
             HWND logsOwner=nullptr;this->try_as<::IWindowNative>()->get_WindowHandle(&logsOwner);
             verboseLogsPresenter->create(winrt::get_self<DiagnosticsPageView>(diagnosticsPageView)->DiagnosticsPanel(),localization,hostConnection,logsOwner,
                 [weak=get_weak()](std::string command)->winrt::Windows::Foundation::IAsyncOperation<bool> {
-                    auto owner=weak.get();if(!owner||owner->windowClosing)co_return false;
+                    auto owner=weak.get();if(!owner||owner->closeMutationsFrozen())co_return false;
                     if(command.rfind("restart-host:",0)==0||command.rfind("factory-reset:",0)==0) {
                         auto reply=winrt::to_string(co_await owner->hostConnection->requestAsync(std::move(command)));
                         if (extractString(reply, "status") != "ok") {
@@ -1583,6 +1584,7 @@ namespace winrt::LightHostModernWinUI::implementation
                 toggle.OnContent(box_value(L""));toggle.OffContent(box_value(L""));toggle.IsOn(value);
                 state.Text(localization.translatedSource(value?L"On":L"Off"));
                 toggle.Toggled([weak=get_weak(),state,section,key,field](const IInspectable& sender,const auto&){if(auto owner=weak.get()){
+                    if(owner->closeMutationsFrozen())return;
                     const bool on=sender.as<ToggleSwitch>().IsOn();VisualPreferences::current().*field=on;saveUiSetting(section,key,on?L"1":L"0");
                     state.Text(owner->localization.translatedSource(on?L"On":L"Off"));owner->applyVisualPreferences();
                 }});
@@ -1596,14 +1598,15 @@ namespace winrt::LightHostModernWinUI::implementation
             BackdropModeBox().IsEnabled(!VisualPreferences::current().performance);
             settingsPageView.Loaded([weak=get_weak()](const auto&,const auto&){if(auto owner=weak.get())owner->applyLocalization();});
             auto hideSidebar=settingsView->HideSidebarToggleSwitch();hideSidebar.OnContent(box_value(L""));hideSidebar.OffContent(box_value(L""));hideSidebar.IsOn(loadUiSetting(L"Appearance",L"HideSidebarToggle",L"0")==L"1");settingsView->HideSidebarToggleState().Text(localization.translatedSource(hideSidebar.IsOn()?L"On":L"Off"));
-            hideSidebar.Toggled([weak=get_weak()](const IInspectable& sender,const auto&){if(auto owner=weak.get()){const bool hidden=sender.as<ToggleSwitch>().IsOn();saveUiSetting(L"Appearance",L"HideSidebarToggle",hidden?L"1":L"0");winrt::get_self<SettingsPageView>(owner->settingsPageView)->HideSidebarToggleState().Text(owner->localization.translatedSource(hidden?L"On":L"Off"));owner->updateSidebarLayout();owner->showNotification(hidden?L"Sidebar button hidden.":L"Sidebar button shown.",false);}});
+            hideSidebar.Toggled([weak=get_weak()](const IInspectable& sender,const auto&){if(auto owner=weak.get()){if(owner->closeMutationsFrozen())return;const bool hidden=sender.as<ToggleSwitch>().IsOn();saveUiSetting(L"Appearance",L"HideSidebarToggle",hidden?L"1":L"0");winrt::get_self<SettingsPageView>(owner->settingsPageView)->HideSidebarToggleState().Text(owner->localization.translatedSource(hidden?L"On":L"Off"));owner->updateSidebarLayout();owner->showNotification(hidden?L"Sidebar button hidden.":L"Sidebar button shown.",false);}});
             settingsView->ShowDangerOptions().OnContent(box_value(L""));settingsView->ShowDangerOptions().OffContent(box_value(L""));
-            settingsView->ShowDangerOptions().Toggled([weak=get_weak()](const IInspectable& sender,const auto&){if(auto owner=weak.get()){const auto page=winrt::get_self<SettingsPageView>(owner->settingsPageView);const bool enabled=sender.as<ToggleSwitch>().IsOn();page->DangerZone().Visibility(enabled?Visibility::Visible:Visibility::Collapsed);page->DangerOptionsState().Text(owner->localization.translatedSource(enabled?L"On":L"Off"));}});
+            settingsView->ShowDangerOptions().Toggled([weak=get_weak()](const IInspectable& sender,const auto&){if(auto owner=weak.get()){if(owner->closeMutationsFrozen())return;const auto page=winrt::get_self<SettingsPageView>(owner->settingsPageView);const bool enabled=sender.as<ToggleSwitch>().IsOn();page->DangerZone().Visibility(enabled?Visibility::Visible:Visibility::Collapsed);page->DangerOptionsState().Text(owner->localization.translatedSource(enabled?L"On":L"Off"));}});
             const auto releasePreference=[this](ToggleSwitch toggle,TextBlock label,const wchar_t* key,bool inApp){
                 toggle.OnContent(box_value(L""));toggle.OffContent(box_value(L""));
                 toggle.IsOn(loadUiSetting(L"Updates",key,loadUiSetting(L"Updates",L"NotifyNewReleases",L"1").c_str())!=L"0");
                 label.Text(localization.translatedSource(toggle.IsOn()?L"On":L"Off"));
                 toggle.Toggled([weak=get_weak(),label,key,inApp](const IInspectable& sender,const auto&){if(auto owner=weak.get()){
+                    if(owner->closeMutationsFrozen())return;
                     const bool on=sender.as<ToggleSwitch>().IsOn();saveUiSetting(L"Updates",key,on?L"1":L"0");
                     label.Text(owner->localization.translatedSource(on?L"On":L"Off"));
                     if(inApp){owner->appNotifiedRelease.clear();if(!on)owner->ReleaseNotification().IsOpen(false);}
@@ -1659,6 +1662,8 @@ namespace winrt::LightHostModernWinUI::implementation
             IconModeBox().SelectionChanged({ this, &MainWindow::IconModeBox_SelectionChanged });
             BackdropModeBox().SelectionChanged([this](IInspectable const&, SelectionChangedEventArgs const&)
             {
+                if (closeMutationsFrozen())
+                    return;
                 if (BackdropModeBox() && BackdropModeBox().SelectedIndex() >= 0)
                 {
                     saveBackdropModeIndex(BackdropModeBox().SelectedIndex());
@@ -1668,6 +1673,8 @@ namespace winrt::LightHostModernWinUI::implementation
             });
             LayoutModeBox().SelectionChanged([this](IInspectable const&, SelectionChangedEventArgs const&)
             {
+                if (closeMutationsFrozen())
+                    return;
                 if (!LayoutModeBox() || LayoutModeBox().SelectedIndex() < 0)
                     return;
 
@@ -1678,7 +1685,7 @@ namespace winrt::LightHostModernWinUI::implementation
             });
             BackdropModeBox().DropDownOpened({ this, &MainWindow::ComboBox_DropDownOpened });
             sidebarOnOpenBox.SelectionChanged([this](IInspectable const&, SelectionChangedEventArgs const&) {
-                if (syncingSidebarPreference || sidebarOnOpenBox.SelectedIndex() < 0) return;
+                if (closeMutationsFrozen() || syncingSidebarPreference || sidebarOnOpenBox.SelectedIndex() < 0) return;
                 saveUiSetting(L"Appearance", L"SidebarOnOpen", sidebarOnOpenBox.SelectedIndex() == 1 ? L"Expanded" : L"Collapsed");
             });
             sidebarOnOpenBox.DropDownOpened({ this, &MainWindow::ComboBox_DropDownOpened });
@@ -1738,7 +1745,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     fire_and_forget MainWindow::chooseUpdateMethodAsync()
     {
-        if(updateChoiceOpen || updateInstallInProgress || windowClosing)co_return;
+        if(updateChoiceOpen || updateInstallInProgress || closeMutationsFrozen())co_return;
         auto lifetime=get_strong();updateChoiceOpen=true;
         try {
             ContentDialog dialog;
@@ -1753,7 +1760,7 @@ namespace winrt::LightHostModernWinUI::implementation
             enableDialogBackgroundDefocus(dialog);sizeDialogToViewport(dialog,RootLayout(),0.65);
             const auto choice=co_await lightHostModern::ui::showAppDialog(dialog);
             updateChoiceOpen=false;
-            if(windowClosing)co_return;
+            if(closeMutationsFrozen())co_return;
             if(choice==ContentDialogResult::Primary)downloadAndInstallUpdateAsync();
             else if(choice==ContentDialogResult::Secondary) {
                 const auto& url=updateService->latest.artifactUrl.empty()?updateService->latest.releaseUrl:updateService->latest.artifactUrl;
@@ -1783,7 +1790,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     winrt::fire_and_forget MainWindow::DiagnosticsEnabled_Toggled(IInspectable const&, RoutedEventArgs const&)
     {
-        if (syncingDiagnosticsControls || diagnosticsChangePending || windowClosing) co_return;
+        if (syncingDiagnosticsControls || diagnosticsChangePending || closeMutationsFrozen()) co_return;
         auto lifetime = get_strong();
         const auto toggle = winrt::get_self<SettingsPageView>(settingsPageView)->DiagnosticsEnabledSwitch();
         const bool enabled = toggle.IsOn();
@@ -1812,6 +1819,8 @@ namespace winrt::LightHostModernWinUI::implementation
 
     void MainWindow::HideSupportTabSwitch_Toggled(IInspectable const&, RoutedEventArgs const&)
     {
+        if (closeMutationsFrozen())
+            return;
         hideSupportTab = HideSupportTabSwitch().IsOn();
         updateToggleStateLabels();
         saveUiSetting(L"General", L"HideSupportTab", hideSupportTab ? L"1" : L"0");
@@ -1825,7 +1834,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     void MainWindow::LanguageBox_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
-        if (syncingLanguageControls || LanguageBox().SelectedIndex() < 0)
+        if (closeMutationsFrozen() || syncingLanguageControls || LanguageBox().SelectedIndex() < 0)
             return;
         const auto item = LanguageBox().SelectedItem().try_as<ComboBoxItem>();
         if (!item)
@@ -2751,7 +2760,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     fire_and_forget MainWindow::notifyWindowsRelease(std::wstring version)
     {
-        if(windowsNoticePending || windowsNotifiedRelease==version)co_return;
+        if(windowsNoticePending || windowsNotifiedRelease==version || closeMutationsFrozen())co_return;
         auto lifetime=get_strong();windowsNoticePending=true;
         try {
             const auto response=co_await hostConnection->requestAsync("notify-release:"+wideToUtf8(version));
@@ -2774,7 +2783,7 @@ namespace winrt::LightHostModernWinUI::implementation
             if (windowClosing) co_return;
             presentUpdateResult();
             const auto peer = hostConnection->snapshotPeer;
-            if (!peer) { winUILog("Update check deferred: host process identity unavailable."); updateCheckStarted=false; co_return; }
+            if (!peer) winUILog("Host process identity unavailable; checking public release metadata only.");
             co_await updateService->checkAsync(APP_VERSION, hostConnection->pipeName, hostConnection->session, peer);
             if (windowClosing) co_return;
             winUILog("Release check completed: " + to_string(updateService->latest.version) + (updateService->latest.available ? " (newer release)." : " (no newer release)."));
@@ -2935,7 +2944,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     void MainWindow::ThemeModeBox_SelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
-        if (syncingThemeControls || !themeModeBox || themeModeBox.SelectedIndex() < 0) return;
+        if (closeMutationsFrozen() || syncingThemeControls || !themeModeBox || themeModeBox.SelectedIndex() < 0) return;
         const auto index = themeModeBox.SelectedIndex();
         saveUiSetting(L"Appearance", L"ThemeMode", index == 0 ? L"System" : index == 1 ? L"Light" : L"Dark");
         // SelectionChanged can run while the native ComboBox popup is updating its
@@ -3517,7 +3526,7 @@ namespace winrt::LightHostModernWinUI::implementation
         if (!button) co_return;
         const bool value = unbox_value_or<bool>(button.IsChecked(), false);
         const auto tag = unbox_value_or<hstring>(button.Tag(), L"");
-        if (!hasFullSnapshot || pendingNormalClose)
+        if (!hasFullSnapshot || closeMutationsFrozen())
         {
             updateGlobalAudioControls();
             co_return;
@@ -4250,6 +4259,7 @@ namespace winrt::LightHostModernWinUI::implementation
         std::string* commandResponse, std::shared_ptr<const lightHostModern::ipc::PipePeer> expectedPeer)
     {
         auto lifetime=get_strong();winrt::apartment_context ui;
+        if (windowClosing || quitRequestPending) co_return false;
         auto deadline=pendingNormalClose?normalCloseDeadline:GetTickCount64()+120000;
         const auto verb=command.substr(0,command.find(':'));
         std::string key;
@@ -4278,11 +4288,11 @@ namespace winrt::LightHostModernWinUI::implementation
         auto ticket=commandIntents.reserve(key,command.size());
         if(!ticket){if(!windowClosing)showNotification(localization.translatedSource(L"Too many pending changes. Wait for the host and try again.").c_str());co_return false;}
         struct ReleaseIntent { lightHostModern::ui::IntentAdmission& queue;lightHostModern::ui::IntentAdmission::Ticket ticket;~ReleaseIntent(){queue.release(ticket);} } releaseIntent{commandIntents,ticket};
-        while(!windowClosing&&!ticket->superseded&&(!commandIntents.ready(ticket)||commandInProgress||snapshotInProgress)&&GetTickCount64()<deadline){
+        while(!windowClosing&&!quitRequestPending&&!ticket->superseded&&(!commandIntents.ready(ticket)||commandInProgress||snapshotInProgress)&&GetTickCount64()<deadline){
             co_await winrt::resume_after(std::chrono::milliseconds(10));co_await ui;
         }
         if(ticket->superseded)co_return true; // The newer explicit value owns acknowledgement/feedback.
-        if(windowClosing)co_return false;
+        if(windowClosing||quitRequestPending)co_return false;
         if(GetTickCount64()>=deadline){showNotification(localization.translatedSource(L"The change expired before it could be sent. Try again after reconnecting.").c_str());co_return false;}
         ticket->started=true;
         if (hostPipeName.empty())
@@ -4333,6 +4343,7 @@ namespace winrt::LightHostModernWinUI::implementation
             }catch(...){valid=false;}
             if(!valid){showNotification(localization.text("audio.selectionFailed",L"Could not apply this audio selection. Refresh the device list and try again.").c_str());co_await refreshSnapshot(true);co_return false;}
         }
+        if(windowClosing||quitRequestPending)co_return false;
         const auto now=GetTickCount64();if(now>=deadline)co_return false;
         const auto response = winrt::to_string(co_await hostConnection->requestAsync(command,
             static_cast<DWORD>((std::min)(deadline-now,static_cast<ULONGLONG>(120000))), std::move(expectedPeer)));
@@ -4562,7 +4573,7 @@ namespace winrt::LightHostModernWinUI::implementation
 
     winrt::fire_and_forget MainWindow::ScanForPlugins_Click(IInspectable, RoutedEventArgs)
     {
-        if (scanDialogOpen || windowClosing) co_return;
+        if (scanDialogOpen || closeMutationsFrozen()) co_return;
         auto lifetime = get_strong();
         scanDialogOpen = true; scanStatusKnown = false;
         try
@@ -4573,7 +4584,7 @@ namespace winrt::LightHostModernWinUI::implementation
                 databasePaths = lightHostModern::ui::ScanPathsDialog::createPane(RootLayout(), localization, pluginScanPaths,
                     [] { return pickFolderPath(); },
                     [weak = get_weak()](const std::vector<std::string>& paths) {
-                        if (auto owner = weak.get(); owner && !owner->windowClosing) {
+                        if (auto owner = weak.get(); owner && !owner->closeMutationsFrozen()) {
                             lightHostModern::ipc::JsonArray saved;
                             lightHostModern::ipc::JsonArray optional;
                             std::set<std::string> retainedOptional;
@@ -4857,6 +4868,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::RemoveMissingPlugins_Click(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
+        if (closeMutationsFrozen()) co_return;
         if ((co_await lightHostModern::ui::confirmDanger(RootLayout(),localization,localization.translatedSource(L"Remove missing plugins?"),localization.translatedSource(L"Remove database entries whose plugin files are no longer available."))) && (co_await sendCommand("remove-missing-known-plugins")))
         {
             showNotification(localization.format("plugins.missingRemoved", L"{0} missing plugins removed.", { std::to_wstring((int) extractNumber(lastCommandResponse, "removed", 0)) }).c_str(),false);
@@ -4866,6 +4878,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::ClearPluginDatabase_Click(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
+        if (closeMutationsFrozen()) co_return;
         co_await confirmClearPluginDatabase();
         if (!windowClosing && currentSection == L"Settings") ClearPluginDatabaseButton().Focus(FocusState::Programmatic);
     }
@@ -4873,6 +4886,7 @@ namespace winrt::LightHostModernWinUI::implementation
     Windows::Foundation::IAsyncAction MainWindow::confirmClearPluginDatabase()
     {
         auto lifetime = get_strong();
+        if (closeMutationsFrozen()) co_return;
         if (!(co_await lightHostModern::ui::confirmDanger(RootLayout(),localization,localization.text("dialogs.plugins.clearTitle",L"Clear plugin database?"),localization.text("dialogs.plugins.clearMessage",L"This removes every installed plugin entry and clears the current running chain."),L"Clear"))) co_return;
         if ((co_await sendCommand("clear-known-plugins")))
         {
@@ -4885,6 +4899,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::DeletePluginStates_Click(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
+        if (closeMutationsFrozen()) co_return;
         if ((co_await sendCommand("delete-plugin-states")))
             showNotification(localization.text("plugins.statesDeleted", L"Plugin states deleted.").c_str(),false);
     }
@@ -4892,9 +4907,9 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::StartWithWindowsCheckBox_Changed(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
-        updateToggleStateLabels();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
+        updateToggleStateLabels();
 
         const bool enabled = isChecked(StartWithWindowsCheckBox());
         if (!(co_await sendCommand(std::string("set-start-with-windows:") + (enabled ? "1" : "0"))))
@@ -4912,7 +4927,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::CloseBehaviorRadioButton_Checked(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
 
         const auto checked = CloseQuitsAppRadioButton().IsChecked();
@@ -4924,9 +4939,9 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::CloseToTraySwitch_Toggled(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
-        updateToggleStateLabels();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
+        updateToggleStateLabels();
 
         closeQuitsHost = !CloseToTraySwitch().IsOn();
         CloseQuitsAppRadioButton().IsChecked(closeQuitsHost);
@@ -4937,9 +4952,9 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::EnableVst2CheckBox_Changed(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
-        updateToggleStateLabels();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
+        updateToggleStateLabels();
 
         vst2RestartRequired = true;
         (co_await sendCommand(std::string("set-enable-vst2:") + (isChecked(EnableVst2CheckBox()) ? "1" : "0")));
@@ -4949,7 +4964,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::AudioPersistenceModeBox_SelectionChanged(IInspectable, SelectionChangedEventArgs)
     {
         auto lifetime = get_strong();
-        if (syncingConfigControls || !AudioPersistenceModeBox() || AudioPersistenceModeBox().SelectedIndex() < 0)
+        if (syncingConfigControls || closeMutationsFrozen() || !AudioPersistenceModeBox() || AudioPersistenceModeBox().SelectedIndex() < 0)
             co_return;
 
         const auto mode = audioPersistenceModeValue(AudioPersistenceModeBox().SelectedIndex());
@@ -4960,7 +4975,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::AudioRecoveryRetrySecondsBox_ValueChanged(NumberBox, NumberBoxValueChangedEventArgs args)
     {
         auto lifetime = get_strong();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
 
         const auto value = args.NewValue();
@@ -4974,7 +4989,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::AudioRecoveryRetryAttemptsBox_ValueChanged(NumberBox, NumberBoxValueChangedEventArgs args)
     {
         auto lifetime = get_strong();
-        if (syncingConfigControls)
+        if (syncingConfigControls || closeMutationsFrozen())
             co_return;
 
         const auto value = args.NewValue();
@@ -5009,12 +5024,12 @@ namespace winrt::LightHostModernWinUI::implementation
 
     fire_and_forget MainWindow::showPreferredDeviceDialogAsync()
     {
-        if (preferredDeviceDialogOpen) co_return;
+        if (preferredDeviceDialogOpen || closeMutationsFrozen()) co_return;
         auto lifetime = get_strong(); preferredDeviceDialogOpen = true;
         try
         {
             const auto command = co_await lightHostModern::ui::showPreferredAudioDialog(RootLayout(), localization, hostConnection);
-            if (!windowClosing && !command.empty()) co_await sendCommand(to_string(command));
+            if (!closeMutationsFrozen() && !command.empty()) co_await sendCommand(to_string(command));
         }
         catch (...) { if (!windowClosing) showNotification(localization.text("audio.deviceListFailed", L"Could not read the device list. Select the backend again to retry.").c_str()); }
         preferredDeviceDialogOpen = false;
@@ -5024,6 +5039,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::RetryAudioDevice_Click(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
+        if (closeMutationsFrozen()) co_return;
         if ((co_await sendCommand("retry-audio-device")))
             showNotification(localization.text("audio.retryStarted", L"Audio device retry started.").c_str(),false);
         refreshSnapshot();
@@ -5037,7 +5053,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::ManageEnabledAudioDevices_Click(IInspectable, RoutedEventArgs)
     {
         auto lifetime = get_strong();
-        if (enabledDevicesOpening || windowClosing || pendingNormalClose) co_return;
+        if (enabledDevicesOpening || closeMutationsFrozen()) co_return;
         enabledDevicesOpening = true;
         struct ReleaseOpening { bool& value; ~ReleaseOpening() { value = false; } } release{enabledDevicesOpening};
         try
@@ -5318,7 +5334,7 @@ namespace winrt::LightHostModernWinUI::implementation
     winrt::fire_and_forget MainWindow::IconModeBox_SelectionChanged(IInspectable, SelectionChangedEventArgs)
     {
         auto lifetime = get_strong();
-        if (syncingConfigControls || !IconModeBox() || IconModeBox().SelectedIndex() < 0)
+        if (syncingConfigControls || closeMutationsFrozen() || !IconModeBox() || IconModeBox().SelectedIndex() < 0)
             co_return;
 
         std::string mode = "color";
@@ -5377,13 +5393,20 @@ namespace winrt::LightHostModernWinUI::implementation
         pendingNormalClose = true;
         normalCloseDeadline = GetTickCount64() + 5000;
         const bool hitTestVisible = RootLayout().IsHitTestVisible();
+        const bool sidebarEnabled = SidebarRail().IsEnabled();
+        const bool releaseNotificationEnabled = ReleaseNotification().IsEnabled();
         const bool editsFrozen = operatingPresenter && operatingPresenter->editsFrozen();
+        closeFluentDropdowns();
         RootLayout().IsHitTestVisible(false);
+        SidebarRail().IsEnabled(false);
+        ReleaseNotification().IsEnabled(false);
         if (operatingPresenter) operatingPresenter->freezeEdits(true);
         bool inputRestored = false;
         const auto restoreInput = [&] {
             if (inputRestored) return;
             RootLayout().IsHitTestVisible(hitTestVisible);
+            SidebarRail().IsEnabled(sidebarEnabled);
+            ReleaseNotification().IsEnabled(releaseNotificationEnabled);
             if (operatingPresenter) operatingPresenter->freezeEdits(editsFrozen);
             inputRestored = true;
         };
@@ -5391,13 +5414,21 @@ namespace winrt::LightHostModernWinUI::implementation
         bool saved = true;
         try { if (operatingPresenter) saved = co_await operatingPresenter->flushPending(normalCloseDeadline); }
         catch (...) { saved = false; }
+        while (saved && (!commandIntents.empty() || commandInProgress || snapshotInProgress)
+            && GetTickCount64() < normalCloseDeadline)
+        {
+            co_await winrt::resume_after(std::chrono::milliseconds(10));
+            co_await ui;
+        }
+        if (!commandIntents.empty() || commandInProgress || snapshotInProgress)
+            saved = false;
         pendingNormalClose = false;
         normalCloseDeadline = 0;
         if (windowClosing) co_return;
         if (!saved)
         {
             restoreInput();
-            showNotification(localization.translatedSource(L"Pending chain edits could not be sent. A local recovery copy was kept. Try closing again after reconnecting.").c_str());
+            showNotification(localization.translatedSource(L"Pending changes could not be sent. The window remains open. Try closing again after reconnecting.").c_str());
             co_return;
         }
         if (!closeQuitsHost)
@@ -5428,7 +5459,6 @@ namespace winrt::LightHostModernWinUI::implementation
             outcome = lightHostModern::ipc::quitOutcome(*transport, response, hostExited());
             if (outcome == lightHostModern::ipc::QuitOutcome::pending && !windowClosing)
             {
-                restoreInput();
                 showQuitPending();
             }
             while (outcome == lightHostModern::ipc::QuitOutcome::pending && !windowClosing)

@@ -26,7 +26,7 @@ PluginDescription fixtureDescription()
 class SlowStatePlugin final : public AudioPluginInstance
 {
 public:
-    enum class CaptureMode { normal, throws, oversized };
+    enum class CaptureMode { normal, throws, oversized, dirtyDuringCapture };
 
     SlowStatePlugin() : AudioPluginInstance(BusesProperties().withInput("In", AudioChannelSet::mono(), true)
         .withOutput("Out", AudioChannelSet::mono(), true)) {}
@@ -56,6 +56,13 @@ public:
             state.setSize(lightHostModern::maximumPluginStateBytes + 1);
             return;
         }
+        if (captureMode == CaptureMode::dirtyDuringCapture)
+        {
+            const int stale = staleCaptureGain;
+            state.replaceAll(&stale, sizeof(stale));
+            editGain(dirtyTargetGain);
+            return;
+        }
         const int value = getGain();
         std::this_thread::sleep_for(200ms);
         state.replaceAll(&value, sizeof(value));
@@ -77,6 +84,8 @@ public:
 
     int getGain() const { return gain.load(); }
     int captures = 0;
+    int staleCaptureGain = 1;
+    int dirtyTargetGain = 1;
     CaptureMode captureMode = CaptureMode::normal;
 
 private:
@@ -440,6 +449,66 @@ void verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode mode)
         && restored->getPluginInstances().front().lastValidState != durableState,
         "A successful capture did not restore normal flushing");
 }
+
+void verifyDirtyCaptureDuringFlushRequiresRetry()
+{
+    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-dirty-flush-" + Uuid().toString());
+    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
+    require(directory.createDirectory().wasOk(), "Could not create an isolated dirty-flush directory");
+    ApplicationProperties isolatedProperties;
+    properties = &isolatedProperties;
+    PropertiesFile::Options options;
+    options.applicationName = "LightHostModern";
+    options.filenameSuffix = ".settings";
+    options.folderName = directory.getFullPathName();
+    isolatedProperties.setStorageParameters(options);
+    auto& settings = *isolatedProperties.getUserSettings();
+    settings.setValue("audioSelectionSuspended", true);
+
+    constexpr int durableGain = 2, newestGain = 4;
+    const auto readPrimaryGain = [&] {
+        lightHostModern::DiskSessionStorage storage(settings.getFile());
+        const auto primary = storage.read(lightHostModern::SessionStorage::Slot::primary);
+        String error;
+        const auto document = lightHostModern::SessionCodec::decode(primary.bytes, error);
+        require(document && document->instances.records.size() == 1, "Could not decode the persisted session");
+        MemoryBlock state;
+        require(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state)
+            && state.getSize() == sizeof(int), "Could not decode the persisted plugin state");
+        int saved = 0;
+        std::memcpy(&saved, state.getData(), sizeof(saved));
+        return saved;
+    };
+
+    {
+        auto engine = std::make_unique<AudioEngine>(false, true);
+        auto& format = installFormat(*engine);
+        engine->getKnownPluginList().addType(fixtureDescription());
+        require(engine->addKnownPluginByIndex(0) && format.instance, "Could not load the dirty-capture fixture");
+        format.instance->editGain(durableGain);
+        require(static_cast<bool>(engine->flushSession()), "Could not flush the initial plugin state");
+
+        format.instance->staleCaptureGain = durableGain;
+        format.instance->dirtyTargetGain = newestGain;
+        format.instance->captureMode = SlowStatePlugin::CaptureMode::dirtyDuringCapture;
+
+        const auto firstFlush = engine->flushSession();
+        require(!firstFlush && firstFlush.captureFailed, "Flush reported success while newer plugin state was pending");
+        require(engine->getStateCaptureFailures().isEmpty() && engine->getSessionSaveStatus().error.isEmpty(),
+            "Incomplete capture was misclassified as a capture exception or storage failure");
+        require(readPrimaryGain() == durableGain, "Incomplete capture did not keep the prior durable session readable");
+
+        format.instance->captureMode = SlowStatePlugin::CaptureMode::normal;
+        const auto secondFlush = engine->flushSession();
+        require(static_cast<bool>(secondFlush), "Second explicit flush did not succeed after the plugin stabilized");
+        require(readPrimaryGain() == newestGain, "Second explicit flush did not persist the latest plugin state");
+    }
+
+    auto restored = std::make_unique<AudioEngine>(false, true);
+    auto& format = installFormat(*restored);
+    restored->loadActivePlugins();
+    require(format.instance && format.instance->getGain() == newestGain, "Reopening did not restore the flushed latest state");
+}
 }
 
 ApplicationProperties& getAppProperties() { return *properties; }
@@ -457,5 +526,7 @@ int main()
         [] { verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::throws); });
     tests.run("an oversized state capture fails flush and preserves the recoverable session",
         [] { verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::oversized); });
+    tests.run("a dirty notification during in-process capture makes flush incomplete until a retry persists the latest state",
+        verifyDirtyCaptureDuringFlushRequiresRetry);
     return tests.result();
 }

@@ -13,17 +13,18 @@ New-Item -ItemType Directory -Force -Path $profile,$OutputDirectory | Out-Null
 $results=[Collections.Generic.List[object]]::new()
 $hostProcess=$null; $uiProcess=$null; $pipe=''; $session=''
 $captureGate = Join-Path $profile 'hold-plugin-capture'
-if (!$QuitRequestsOnly) {
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class LifetimeWindow {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
   public delegate bool EnumCallback(IntPtr window, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumCallback callback,IntPtr data);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
   [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window,StringBuilder name,int count);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr window, ref POINT point);
   public static void OpenTray(uint process) {
     // Reopen through the real tray notification callback (NIN_BALLOONUSERCLICK).
     // This lifecycle test does not post a Windows notification or try to drive
@@ -36,9 +37,22 @@ public static class LifetimeWindow {
       return true;
     },IntPtr.Zero);
   }
+  public static void PostClickAtScreenPoint(IntPtr window, int screenX, int screenY) {
+    var pt = new POINT { X = screenX, Y = screenY };
+    if (ScreenToClient(window, ref pt)) {
+      IntPtr lParam = new IntPtr(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+      PostMessage(window, 0x0201, new IntPtr(1), lParam);
+      PostMessage(window, 0x0202, IntPtr.Zero, lParam);
+    }
+  }
+  public static void PostKey(IntPtr window, int virtualKey) {
+    PostMessage(window, 0x0100, new IntPtr(virtualKey), IntPtr.Zero);
+    PostMessage(window, 0x0101, new IntPtr(virtualKey), IntPtr.Zero);
+  }
 }
 '@
-}
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 function UI([string[]]$Arguments) {
     $result=& winapp ui @Arguments -a $script:uiProcess.Id --json
     if ($LASTEXITCODE -ne 0) { throw "UI command failed: $result" }
@@ -61,6 +75,10 @@ function Find-Ui {
         Start-Sleep -Milliseconds 100
     } while ($true)
     if (!$QuitRequestsOnly) { UI @('wait-for','NavDashboard','-t','10000') | Out-Null }
+    else {
+        $uiDeadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (!(Find-TestControl 'RootNavigation') -and [DateTime]::UtcNow -lt $uiDeadline) { Start-Sleep -Milliseconds 100 }
+    }
 }
 function Start-Host {
     $previousGate = $env:LIGHTHOST_SCENARIO_CAPTURE_GATE
@@ -93,7 +111,10 @@ function Mutate([string]$Command,[object[]]$Arguments=@()) {
 function Request-UiClose {
     # Exercise the native close path without a name selector that can also
     # match Settings controls such as "Close to tray".
-    if (!$uiProcess.CloseMainWindow()) { throw 'Cannot request window close' }
+    $hwnd = Get-TestUiWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero -or ![LifetimeWindow]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Cannot request window close'
+    }
 }
 function Close-Ui {
     Request-UiClose
@@ -114,10 +135,31 @@ function Scenario([string]$Name,[scriptblock]$Work) {
     Write-Host "PASS: $Name"
 }
 function Find-TestControl([string]$Id) {
-    $window = [Windows.Automation.AutomationElement]::FromHandle($uiProcess.MainWindowHandle)
-    $condition = [Windows.Automation.PropertyCondition]::new(
+    $byProcess = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$uiProcess.Id)
+    $byId = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
-    $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+    $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [Windows.Automation.TreeScope]::Children, $byProcess)
+    for ($i = 0; $i -lt $windows.Count; ++$i) {
+        $found = $windows[$i].FindFirst([Windows.Automation.TreeScope]::Descendants, $byId)
+        if ($found) { return $found }
+    }
+    return $null
+}
+function Get-TestUiWindowHandle {
+    $byProcess = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$uiProcess.Id)
+    $byId = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'RootNavigation')
+    $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [Windows.Automation.TreeScope]::Children, $byProcess)
+    for ($i = 0; $i -lt $windows.Count; ++$i) {
+        if ($windows[$i].FindFirst([Windows.Automation.TreeScope]::Descendants, $byId)) {
+            return [IntPtr]$windows[$i].Current.NativeWindowHandle
+        }
+    }
+    return $uiProcess.MainWindowHandle
 }
 function Wait-CloseNotice([string]$Expected) {
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
@@ -131,8 +173,6 @@ function Wait-CloseNotice([string]$Expected) {
 }
 try {
     if ($QuitRequestsOnly) {
-        Add-Type -AssemblyName UIAutomationClient
-        Add-Type -AssemblyName UIAutomationTypes
         Start-Host
         Scenario 'Native close-to-tray keeps the host alive' {
             Mutate 'set-close-behavior' @('tray')
@@ -147,7 +187,7 @@ try {
             $script:uiProcess = $null
         }
         Start-Host
-        Scenario 'A save refusal keeps both processes alive and a delayed retry quits once' {
+        Scenario 'A delayed quit refusal keeps settings frozen until refused, allows subsequent edits, and a delayed confirmation closes cleanly' {
             $fixturePath = (Resolve-Path -LiteralPath $PluginPath).Path
             Mutate 'begin-plugin-scan'
             Mutate 'scan-plugin-path' @($fixturePath)
@@ -167,32 +207,111 @@ try {
             Start-Sleep -Milliseconds 1500
             $id = (Send-HostRequest $pipe 'snapshot').activePlugins[0].instanceId
             $sessionPath = Join-Path $profile 'LightHostModern.settings.session.json'
+
+            $settingsNav = $null
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            do {
+                $uiProcess.Refresh()
+                if ($uiProcess.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $settingsNav = Find-TestControl 'NavSettings'
+                    if ($settingsNav -and $settingsNav.Current.IsEnabled) { break }
+                }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (!$settingsNav -or !$settingsNav.Current.IsEnabled) { throw 'The settings navigation item was unavailable.' }
+            $navPattern = $null
+            if ($settingsNav.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$navPattern)) { $navPattern.Invoke() }
+            else { $settingsNav.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            $vst2Control = $null; $closeControl = $null
+            do {
+                $vst2Control = Find-TestControl 'EnableVst2'
+                $closeControl = Find-TestControl 'CloseToTray'
+                if ($vst2Control -and $vst2Control.Current.IsEnabled -and $closeControl -and
+                    $closeControl.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq [Windows.Automation.ToggleState]::Off) {
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (!$vst2Control -or !$vst2Control.Current.IsEnabled -or !$closeControl -or
+                $closeControl.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) {
+                throw 'Settings controls did not synchronize before quit test.'
+            }
+            $vst2Initial = (Send-HostRequest $pipe 'snapshot').appConfig.vst2RuntimeEnabled
+            if ($vst2Initial) { throw 'Expected VST2 setting to start disabled.' }
+
+            $attemptFrozenSettingsEdit = {
+                $vst2 = Find-TestControl 'EnableVst2'
+                $close = Find-TestControl 'CloseToTray'
+                if (!$vst2 -or $vst2.Current.IsEnabled) { throw 'EnableVst2 remained enabled while quit was pending.' }
+                if (!$close -or $close.Current.IsEnabled) { throw 'CloseToTray remained enabled while quit was pending.' }
+                $toggle = $null
+                if ($vst2.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+                    try {
+                        $toggle.Toggle()
+                        throw 'TogglePattern succeeded on frozen EnableVst2 control.'
+                    } catch [Windows.Automation.ElementNotEnabledException] {}
+                }
+                $uiHwnd = Get-TestUiWindowHandle
+                $rect = $vst2.Current.BoundingRectangle
+                if (!$rect.IsEmpty) {
+                    [LifetimeWindow]::PostClickAtScreenPoint($uiHwnd, [int]($rect.Left + $rect.Width / 2), [int]($rect.Top + $rect.Height / 2))
+                }
+                [LifetimeWindow]::PostKey($uiHwnd, 0x20)
+                [LifetimeWindow]::PostKey($uiHwnd, 0x0D)
+                Request-UiClose
+                Request-UiClose
+                Start-Sleep -Milliseconds 250
+                if ($hostProcess.HasExited -or $uiProcess.HasExited) { throw 'A repeated close or edit tore down a pending quit.' }
+            }
+
             $lock = [IO.File]::Open($sessionPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
                 Mutate 'rename-plugin' @($id, 'Pending during quit')
-                Request-UiClose
+                New-Item -ItemType File -Path $captureGate | Out-Null
+                try {
+                    Request-UiClose
+                    Wait-CloseNotice 'still processing quit'
+                    if (!(Test-Path -LiteralPath ($captureGate + '.entered'))) { throw 'Delayed quit did not reach the plugin state callback.' }
+                    & $attemptFrozenSettingsEdit
+                } finally { Remove-Item -LiteralPath $captureGate -ErrorAction SilentlyContinue }
                 Wait-CloseNotice 'The window remains open'
                 if ($hostProcess.HasExited -or $uiProcess.HasExited) { throw 'The quit refusal closed a process.' }
-                $settingsNav = Find-TestControl 'NavSettings'
-                if (!$settingsNav -or !$settingsNav.Current.IsEnabled) { throw 'The settings control was unavailable after refusal.' }
-                $pattern = $null
-                if ($settingsNav.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
-                else { $settingsNav.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
-                $deadline = [DateTime]::UtcNow.AddSeconds(5)
-                while (!(Find-TestControl 'CloseToTray') -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
-                if (!(Find-TestControl 'CloseToTray')) { throw 'Settings could not open after the quit refusal.' }
+                $afterRefusal = Send-HostRequest $pipe 'snapshot'
+                if ($afterRefusal.appConfig.vst2RuntimeEnabled -or $afterRefusal.appConfig.closeBehavior -ne 'quit') {
+                    throw 'Settings mutation ran while host quit was pending.'
+                }
             } finally { $lock.Dispose() }
+
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            do {
+                $vst2Control = Find-TestControl 'EnableVst2'
+                if ($vst2Control -and $vst2Control.Current.IsEnabled) { break }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (!$vst2Control -or !$vst2Control.Current.IsEnabled) { throw 'EnableVst2 remained disabled after quit refusal.' }
+            $vst2Control.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            while (!(Send-HostRequest $pipe 'snapshot').appConfig.vst2RuntimeEnabled) {
+                if ([DateTime]::UtcNow -ge $deadline) { throw 'Settings edit after quit refusal did not persist.' }
+                Start-Sleep -Milliseconds 100
+            }
 
             New-Item -ItemType File -Path $captureGate | Out-Null
             try {
                 Request-UiClose
                 Wait-CloseNotice 'still processing quit'
-                if (!(Test-Path -LiteralPath ($captureGate + '.entered'))) { throw 'Quit did not reach the plugin state callback.' }
-                Request-UiClose
-                Request-UiClose
-                if ($hostProcess.HasExited -or $uiProcess.HasExited) { throw 'A repeated close tore down a pending quit.' }
-            } finally { Remove-Item -LiteralPath $captureGate }
+                if (!(Test-Path -LiteralPath ($captureGate + '.entered'))) { throw 'Confirmed quit did not reach the plugin state callback.' }
+                & $attemptFrozenSettingsEdit
+            } finally { Remove-Item -LiteralPath $captureGate -ErrorAction SilentlyContinue }
             if (!$hostProcess.WaitForExit(12000) -or !$uiProcess.WaitForExit(5000)) { throw 'Confirmed quit left a process alive.' }
+
+            [xml]$savedSettings = Get-Content -LiteralPath (Join-Path $profile 'LightHostModern.settings') -Raw
+            $savedVst2 = ($savedSettings.PROPERTIES.VALUE | Where-Object name -eq 'enableVst2').val
+            $savedClose = ($savedSettings.PROPERTIES.VALUE | Where-Object name -eq 'closeBehavior').val
+            if ($savedVst2 -ne '1' -or $savedClose -ne 'quit') {
+                throw "Settings on disk did not match post-refusal state (enableVst2=$savedVst2, closeBehavior=$savedClose)."
+            }
         }
         return
     }

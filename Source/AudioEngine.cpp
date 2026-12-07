@@ -964,6 +964,7 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
         // Stage the capture independently: a nested message cannot invalidate a
         // reference to the session record. Encoding happens after audio resumes.
         auto staged = record;
+        const auto revision = slot->stateRevision.load();
         slot->stateDirty.exchange(false, std::memory_order_relaxed);
         double captureMs = 0;
         size_t remaining=lightHostModern::maximumSessionStateBytes-4u*1024*1024;
@@ -982,17 +983,19 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
         if (current < 0) continue;
         if (captureMs >= 20.0)
             Logger::writeToLog("LightHostModern: slow plugin state capture instance=" + id + " suspendedMs=" + String(captureMs, 2));
+        // A notification raised during capture must survive this pass and mark the flush incomplete.
+        const bool changed = slot->stateDirty.load(std::memory_order_relaxed) || slot->stateChangedSince(revision);
         if (ok) {
             instances.records[static_cast<size_t>(current)].lastValidState = std::move(staged.lastValidState);
-            pendingStateCaptures.erase(id);
+            if (changed) { pendingStateCaptures.insert(id); newerStatePending = true; captureComplete = false; }
+            else pendingStateCaptures.erase(id);
             captured = true;
         } else {
             pendingStateCaptures.insert(id);
             stateCaptureFailures.add(id);
             Logger::writeToLog("LightHostModern: state capture failed; previous state retained for " + id);
+            if (changed) { newerStatePending = true; captureComplete = false; }
         }
-        // A notification raised during capture must survive this pass.
-        if (slot->stateDirty.load(std::memory_order_relaxed)) { pendingStateCaptures.insert(id); newerStatePending = true; }
     }
     // A completed capture may have covered A while the timer already consumed
     // the notification for B. Keep that revision scheduled after removing A's ticket.
