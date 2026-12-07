@@ -84,18 +84,24 @@ if(BUILD_TESTING)
                   "$ENV{${_program_files_x86}}/Windows Kits/10/Include/${CMAKE_SYSTEM_VERSION}/cppwinrt"
             REQUIRED)
         target_include_directories(LightHostModernWinUiTransportTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
-        target_link_libraries(LightHostModernWinUiTransportTests PRIVATE windowsapp)
+        target_compile_definitions(LightHostModernWinUiTransportTests PRIVATE NOMINMAX)
+        target_link_libraries(LightHostModernWinUiTransportTests PRIVATE windowsapp Catch2::Catch2WithMain)
         set_property(TARGET LightHostModernWinUiTransportTests PROPERTY CXX_STANDARD 20)
         target_compile_options(LightHostModernWinUiTransportTests PRIVATE /utf-8)
-        add_test(NAME winui-json-and-async-transport COMMAND LightHostModernWinUiTransportTests)
-        set_tests_properties(winui-json-and-async-transport PROPERTIES TIMEOUT 20)
+        catch_discover_tests(LightHostModernWinUiTransportTests
+            TEST_PREFIX "winui-json-and-async-transport::"
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES LABELS "unit" TIMEOUT 20)
         add_executable(LightHostModernLateTransportTests Tests/LateTransportTests.cpp)
         target_include_directories(LightHostModernLateTransportTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
-        target_link_libraries(LightHostModernLateTransportTests PRIVATE windowsapp)
+        target_compile_definitions(LightHostModernLateTransportTests PRIVATE NOMINMAX)
+        target_link_libraries(LightHostModernLateTransportTests PRIVATE windowsapp Catch2::Catch2)
         set_property(TARGET LightHostModernLateTransportTests PROPERTY CXX_STANDARD 20)
         target_compile_options(LightHostModernLateTransportTests PRIVATE /utf-8)
-        add_test(NAME winui-late-operation-reconciliation COMMAND LightHostModernLateTransportTests)
-        set_tests_properties(winui-late-operation-reconciliation PROPERTIES TIMEOUT 20)
+        catch_discover_tests(LightHostModernLateTransportTests
+            TEST_PREFIX "winui-late-operation-reconciliation::"
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES LABELS "unit" TIMEOUT 20)
     endif()
 endif()
 
