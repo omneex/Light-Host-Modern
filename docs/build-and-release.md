@@ -1,5 +1,29 @@
 # Build and release
 
+## GitHub Actions and releases
+
+Pull requests, pushes to `main`, and manual Windows workflow runs build x64 Release,
+check PowerShell syntax, run CTest, and inspect the MSI and portable ZIP through
+`Build Release.ps1` and the package inspection suite. The workflow installs WiX
+5.0.2 and checks for the Visual Studio 2022 v143 UWP C++ tools. Download the
+`windows-release` artifact for the tested packages; failed CTest logs are uploaded
+when available. Hosted CI does not exercise physical audio, UI automation, real
+plugins, or the MSI install/upgrade/uninstall lifecycle.
+
+To publish, merge the intended commit to the default branch and synchronize the
+version in `CMakeLists.txt`, `Utilities/Build Release.ps1`, WinUI `Version.rc`,
+`Package.appxmanifest`, `app.manifest`, and `MainWindow`'s `APP_VERSION`. Push a
+stable `vX.Y.Z` tag pointing to that commit. The release workflow checks the tag
+and source versions, builds and tests, and publishes the MSI, portable ZIP,
+metadata and checksums from that run with generated notes. It refuses to replace
+an existing release. If creation fails, inspect GitHub for an incomplete draft;
+review its assets and complete or delete the draft manually before retrying.
+
+Hosted builds have no signing credentials: packages are unsigned and require
+manual download and installation. They have no signed update manifest. This fork
+does not supply automatic updates: release discovery and production trust remain
+configured for upstream. Publishing these assets does not change that trust.
+
 LightHostModern has two native build systems: CMake builds the JUCE host and its helpers, while MSBuild builds the C++/WinRT WinUI shell. The build helpers stage the self-contained UI beside the host. This guide describes version 2.0.0; CMake, WinUI manifests, About, the updater and package metadata use that version.
 
 ## Requirements

@@ -542,7 +542,7 @@ if (!$SkipBuild) {
 $buildDirectory = Join-Path $repoRoot "out\build\$Preset"
 if (!$SkipTests) {
     $ctestPath = Join-Path (Split-Path (Resolve-CMake) -Parent) 'ctest.exe'
-    Invoke-Checked -FilePath $ctestPath -Arguments @('--test-dir', $buildDirectory, '-C', $Configuration, '--output-on-failure')
+    Invoke-Checked -FilePath $ctestPath -Arguments @('--test-dir', $buildDirectory, '-C', $Configuration, '--output-on-failure', '--no-tests=error')
 }
 $hostOutput = Join-Path $buildDirectory "LightHostModern_artefacts\$Configuration"
 $hostExe = Join-Path $hostOutput $exeName
