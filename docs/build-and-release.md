@@ -33,7 +33,7 @@ The release script finds `tools/wix/wix.exe` and resolves its required UI
 extension. WiX/.NET are packaging tools; building the native host and WinUI does
 not require this tool installation.
 
-Default fetched dependencies are JUCE 8.0.13, Steinberg VST3 SDK `v3.8.0_build_66`, the pinned ASIO SDK revision, and Xaymar VST2 headers v0.4.0 when the `XAYMAR` provider is selected. CMake fixes their revisions or archive hash. The helpers prefer available source caches under `out/deps`; see [Licensing and corresponding source](licensing.md) for the pins and notices. The current CMake configuration resolves the selected VST2 provider even when VST2 hosting is `OFF`.
+Default fetched dependencies are JUCE 8.0.13, Steinberg VST3 SDK `v3.8.0_build_66`, the pinned ASIO SDK revision, and Xaymar VST2 headers v0.4.0 when the `XAYMAR` provider is selected. When `BUILD_TESTING=ON` (the default), CMake also fetches Catch2 `v3.8.1` (BSL-1.0, test-only and never linked into shipping binaries). CMake fixes their revisions or archive hash. The helpers prefer available source caches under `out/deps` (including `out/deps/catch2-3.8.1` for Catch2); see [Licensing and corresponding source](licensing.md) for the pins and notices. The current CMake configuration resolves the selected VST2 provider even when VST2 hosting is `OFF`.
 
 ## Build the host
 
@@ -72,6 +72,7 @@ CTest regression executables are enabled by default (`BUILD_TESTING=ON`). After 
 
 ```powershell
 ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure
+ctest --test-dir out/build/windows-vs2022 -C Release -L unit --output-on-failure
 ```
 
 CTest covers IPC and transport, device policy/recovery, session and profile data, routing and realtime processing, scanner behavior, update validation and isolated-worker failures. Some tests start fixture worker processes or write temporary files; these are not UI automation or a real-device session. Passing CTest does not establish the results of the separate PowerShell integration, real-plugin, hardware or installer lifecycle suites. Build the full targets before running CTest; a build made only with `-ApplicationOnly` may not have current test executables.

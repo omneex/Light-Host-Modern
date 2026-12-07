@@ -1,16 +1,47 @@
 #include "AudioEngine.h"
-#include "ScenarioRunner.h"
+#include "Harness/JuceTestInit.h"
+#include <catch2/catch_test_macros.hpp>
 #include <Windows.h>
+#include <array>
 #include <chrono>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 
+LIGHTHOST_REGISTER_JUCE_GUI_LISTENER();
+
 using namespace std::chrono_literals;
-using scenarios::require;
 
 namespace
 {
 ApplicationProperties* properties = nullptr;
+
+struct ScopedTestProfile
+{
+    File directory;
+    ApplicationProperties isolatedProperties;
+
+    explicit ScopedTestProfile(const String& prefix)
+        : directory(File::getSpecialLocation(File::tempDirectory).getChildFile(prefix + Uuid().toString()))
+    {
+        REQUIRE(directory.createDirectory().wasOk());
+        PropertiesFile::Options options;
+        options.applicationName = "LightHostModern";
+        options.filenameSuffix = ".settings";
+        options.folderName = directory.getFullPathName();
+        isolatedProperties.setStorageParameters(options);
+        isolatedProperties.getUserSettings()->setValue("audioSelectionSuspended", true);
+        properties = &isolatedProperties;
+    }
+
+    ~ScopedTestProfile()
+    {
+        properties = nullptr;
+        directory.deleteRecursively();
+    }
+
+    PropertiesFile& settings() { return *isolatedProperties.getUserSettings(); }
+};
 
 PluginDescription fixtureDescription()
 {
@@ -198,7 +229,7 @@ private:
 
     float renderSignal()
     {
-        std::array<float, 64> input, output {};
+        std::array<float, 64> input, output{};
         input.fill(0.25f);
         const float* inputs[] = {input.data()};
         float* outputs[] = {output.data()};
@@ -250,21 +281,18 @@ TestFormat& installFormat(AudioEngine& engine)
     engine.getFormatManager().addFormat(std::move(format));
     return installed;
 }
+}
 
-void verifyDeferredAutosave()
+ApplicationProperties& getAppProperties() { return *properties; }
+void lightHostModernLog(const String&) {}
+void setLightHostModernCrashContext(const String&) {}
+void clearLightHostModernCrashContext() {}
+
+TEST_CASE("slow automatic plugin capture stays pending while the device is attached and saves the latest edit after close",
+    "[plugin-autosave][unit]")
 {
-    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-autosave-" + Uuid().toString());
-    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
-    require(directory.createDirectory().wasOk(), "Could not create the isolated test directory");
-    ApplicationProperties isolatedProperties;
-    properties = &isolatedProperties;
-    PropertiesFile::Options options;
-    options.applicationName = "LightHostModern";
-    options.filenameSuffix = ".settings";
-    options.folderName = directory.getFullPathName();
-    isolatedProperties.setStorageParameters(options);
-    auto& settings = *isolatedProperties.getUserSettings();
-    settings.setValue("audioSelectionSuspended", true);
+    ScopedTestProfile profile("lhm-autosave-");
+    auto& settings = profile.settings();
 
     constexpr int latestGain = 4;
     PlaybackProbe probe;
@@ -272,10 +300,12 @@ void verifyDeferredAutosave()
         AudioEngine engine(false, true);
         auto& format = installFormat(engine);
         engine.getKnownPluginList().addType(fixtureDescription());
-        require(engine.addKnownPluginByIndex(0) && format.instance, "Could not load the slow in-process fixture");
+        REQUIRE(engine.addKnownPluginByIndex(0));
+        REQUIRE(format.instance != nullptr);
         auto& plugin = *format.instance;
-        if (!engine.flushSession())
-            throw std::runtime_error(("Could not save the baseline state: " + engine.getSessionSaveStatus().error).toStdString());
+        INFO(engine.getSessionSaveStatus().error);
+        REQUIRE(static_cast<bool>(engine.flushSession()));
+
         const auto initialRevision = engine.getSessionSaveStatus().savedRevision;
         const int initialCaptures = plugin.captures;
 
@@ -286,78 +316,72 @@ void verifyDeferredAutosave()
         setup.inputDeviceName = setup.outputDeviceName = "Signal";
         setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
         setup.inputChannels = setup.outputChannels = BigInteger(1);
-        require(manager.setAudioDeviceSetup(setup, false).isEmpty(), "Could not start simulated playback");
-        require(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }), "Playback did not reach the synthetic output");
+        REQUIRE(manager.setAudioDeviceSetup(setup, false).isEmpty());
+        REQUIRE(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }));
         probe.monitoring = true;
         const auto playbackRevision = engine.getChainVersion();
 
         for (const int value : {2, 3})
         {
+            CAPTURE(value);
             const auto before = probe.audibleBlocks.load();
             plugin.editGain(value);
             dispatchUntil(1800ms, [] { return false; });
-            require(probe.audibleBlocks > before, "Callbacks did not continue through the autosave deadline");
-            require(probe.silentBlocks == 0, "Automatic state capture silenced playback");
-            require(plugin.captures == initialCaptures, "Automatic state capture ran while playback was active");
-            require(engine.getSessionSaveStatus().requestedRevision == initialRevision, "Deferral queued a redundant disk save");
-            require(engine.getChainVersion() == playbackRevision, "Deferral changed the chain revision");
+            REQUIRE(probe.audibleBlocks > before);
+            REQUIRE(probe.silentBlocks == 0);
+            REQUIRE(plugin.captures == initialCaptures);
+            REQUIRE(engine.getSessionSaveStatus().requestedRevision == initialRevision);
+            REQUIRE(engine.getChainVersion() == playbackRevision);
         }
 
         auto* const attachedDevice = manager.getCurrentAudioDevice();
-        require(attachedDevice != nullptr, "The synthetic device was detached before stopping it");
+        REQUIRE(attachedDevice != nullptr);
         attachedDevice->stop();
         plugin.editGain(latestGain);
         dispatchUntil(1800ms, [] { return false; });
-        require(manager.getCurrentAudioDevice() == attachedDevice && attachedDevice->isOpen() && !attachedDevice->isPlaying(),
-            "The synthetic device did not stay attached and stopped through the autosave deadline");
-        require(plugin.captures == initialCaptures, "Automatic state capture ran during a transient device stop");
-        require(engine.getSessionSaveStatus().requestedRevision == initialRevision, "A transient device stop queued a disk save");
+        REQUIRE(manager.getCurrentAudioDevice() == attachedDevice);
+        REQUIRE(attachedDevice->isOpen());
+        REQUIRE_FALSE(attachedDevice->isPlaying());
+        REQUIRE(plugin.captures == initialCaptures);
+        REQUIRE(engine.getSessionSaveStatus().requestedRevision == initialRevision);
 
         manager.closeAudioDevice();
-        require(dispatchUntil(5s, [&] { return engine.getSessionSaveStatus().savedRevision > initialRevision; }),
-            "Deferred plugin state was not written after the device closed");
-        require(plugin.captures == initialCaptures + 1, "Deferred edits did not coalesce into one capture");
+        REQUIRE(dispatchUntil(5s, [&] { return engine.getSessionSaveStatus().savedRevision > initialRevision; }));
+        REQUIRE(plugin.captures == initialCaptures + 1);
 
         // Read the primary before an explicit flush or destruction can capture the edit.
         lightHostModern::DiskSessionStorage storage(settings.getFile());
         const auto primary = storage.read(lightHostModern::SessionStorage::Slot::primary);
         String error;
         const auto document = lightHostModern::SessionCodec::decode(primary.bytes, error);
-        require(document && document->instances.records.size() == 1, "Could not decode the autosaved session");
+        REQUIRE(document);
+        REQUIRE(document->instances.records.size() == 1);
         MemoryBlock state;
-        require(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state)
-            && state.getSize() == sizeof(int), "Could not decode the autosaved plugin state");
+        REQUIRE(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state));
+        REQUIRE(state.getSize() == sizeof(int));
         int saved = 0;
         std::memcpy(&saved, state.getData(), sizeof(saved));
-        require(saved == latestGain, "The autosave did not preserve the edit made during the transient stop");
+        REQUIRE(saved == latestGain);
     }
 
     AudioEngine reloaded(false, true);
     auto& format = installFormat(reloaded);
     reloaded.loadActivePlugins();
-    require(format.instance && format.instance->getGain() == latestGain, "The latest edit did not survive session reload");
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(format.instance->getGain() == latestGain);
 }
 
-void verifyDriverRestartRemapsChain()
+TEST_CASE("an unsolicited driver restart republishes Chain routing for a changed input mask",
+    "[plugin-autosave][unit]")
 {
-    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-mask-restart-" + Uuid().toString());
-    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
-    require(directory.createDirectory().wasOk(), "Could not create the isolated restart test directory");
-    ApplicationProperties isolatedProperties;
-    properties = &isolatedProperties;
-    PropertiesFile::Options options;
-    options.applicationName = "LightHostModern";
-    options.filenameSuffix = ".settings";
-    options.folderName = directory.getFullPathName();
-    isolatedProperties.setStorageParameters(options);
-    auto& settings = *isolatedProperties.getUserSettings();
-    settings.setValue("audioSelectionSuspended", true);
-    settings.setValue("operatingMode", "chain");
+    ScopedTestProfile profile("lhm-mask-restart-");
+    profile.settings().setValue("operatingMode", "chain");
 
     PlaybackProbe probe;
     const auto ownedEngine = std::make_unique<AudioEngine>(false, true);
     auto& engine = *ownedEngine;
-    require(engine.isChainMode(), "The restart test did not open in Chain mode");
+    REQUIRE(engine.isChainMode());
+
     auto& manager = engine.getDeviceManager();
     manager.addAudioDeviceType(std::make_unique<TestDeviceType>(probe));
     manager.setCurrentAudioDeviceType("AutosaveTest", false);
@@ -365,14 +389,15 @@ void verifyDriverRestartRemapsChain()
     setup.inputDeviceName = setup.outputDeviceName = "Signal";
     setup.useDefaultInputChannels = setup.useDefaultOutputChannels = false;
     setup.inputChannels = setup.outputChannels = BigInteger(1);
-    require(manager.setAudioDeviceSetup(setup, false).isEmpty(), "Could not start the restart test device");
+    REQUIRE(manager.setAudioDeviceSetup(setup, false).isEmpty());
     auto* device = dynamic_cast<TestDevice*>(manager.getCurrentAudioDevice());
-    require(device && device->isPlaying(), "The restart test device did not start");
+    REQUIRE(device != nullptr);
+    REQUIRE(device->isPlaying());
 
     const auto state = engine.getOperatingState();
     lightHostModern::RoutingGraph graph;
     String parseError;
-    require(lightHostModern::RoutingGraph::parse(state["graph"], graph, parseError), "Could not read the restart test graph");
+    REQUIRE(lightHostModern::RoutingGraph::parse(state["graph"], graph, parseError));
     graph.edges = {{"stereo-to-mono", "audio-in", "audio-out", 0, 0, 2, 1}};
     DynamicObject::Ptr request = new DynamicObject();
     request->setProperty("action", "graph");
@@ -381,34 +406,24 @@ void verifyDriverRestartRemapsChain()
     request->setProperty("revision", String(engine.getChainVersion()));
     request->setProperty("graph", graph.json());
     const auto error = engine.handleOperatingCommand(var(request.get()));
-    if (error.isNotEmpty())
-        throw std::runtime_error(("Could not connect both physical inputs: " + error).toStdString());
-    require(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }), "Initial physical input did not reach the output");
+    INFO(error);
+    REQUIRE(error.isEmpty());
+    REQUIRE(dispatchUntil(2s, [&] { return probe.audibleBlocks >= 8; }));
 
     const auto beforeRestart = engine.getChainVersion();
-    require(device->restartWithInputMask(BigInteger(2)) == 0.0f, "Driver restart passed signal through the stale input map");
-    require(engine.getChainVersion() == beforeRestart, "Routing republished before dispatching the driver's restart notification");
+    REQUIRE(device->restartWithInputMask(BigInteger(2)) == 0.0f);
+    REQUIRE(engine.getChainVersion() == beforeRestart);
     const auto audibleBeforeDispatch = probe.audibleBlocks.load();
-    require(dispatchUntil(2s, [&] {
+    REQUIRE(dispatchUntil(2s, [&] {
         return engine.getChainVersion() > beforeRestart && probe.audibleBlocks >= audibleBeforeDispatch + 8;
-    }), "Driver restart notification did not publish routing for the new physical input");
+    }));
     manager.closeAudioDevice();
 }
 
-void verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode mode)
+static void verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode mode)
 {
-    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-flush-" + Uuid().toString());
-    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
-    require(directory.createDirectory().wasOk(), "Could not create an isolated session directory");
-    ApplicationProperties isolatedProperties;
-    properties = &isolatedProperties;
-    PropertiesFile::Options options;
-    options.applicationName = "LightHostModern";
-    options.filenameSuffix = ".settings";
-    options.folderName = directory.getFullPathName();
-    isolatedProperties.setStorageParameters(options);
-    auto& settings = *isolatedProperties.getUserSettings();
-    settings.setValue("audioSelectionSuspended", true);
+    ScopedTestProfile profile("lhm-flush-");
+    auto& settings = profile.settings();
 
     constexpr int durableGain = 2, newestGain = 4;
     String id, durableState;
@@ -416,54 +431,59 @@ void verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode mode)
         auto engine = std::make_unique<AudioEngine>(false, true);
         auto& format = installFormat(*engine);
         engine->getKnownPluginList().addType(fixtureDescription());
-        require(engine->addKnownPluginByIndex(0) && format.instance, "Could not load a plugin to save");
+        REQUIRE(engine->addKnownPluginByIndex(0));
+        REQUIRE(format.instance != nullptr);
         format.instance->editGain(durableGain);
-        require(static_cast<bool>(engine->flushSession()), "Could not flush the initial plugin state");
+        REQUIRE(static_cast<bool>(engine->flushSession()));
         id = engine->getPluginInstances().front().id;
         durableState = engine->getPluginInstances().front().lastValidState;
-        require(durableState.isNotEmpty(), "Initial flush did not capture plugin state");
+        REQUIRE(durableState.isNotEmpty());
 
         format.instance->editGain(newestGain);
         format.instance->captureMode = mode;
-        require(engine->renamePlugin(0, "Preserved chain edit"), "Could not queue a chain change");
+        REQUIRE(engine->renamePlugin(0, "Preserved chain edit"));
         const auto failed = engine->flushSession();
-        require(!failed && failed.captureFailed, "Flush did not report the plugin capture failure");
-        require(engine->getStateCaptureFailures().contains(id) && engine->getSessionSaveStatus().error.isEmpty(),
-            "Capture failure was missing or reported as a storage failure");
+        REQUIRE_FALSE(static_cast<bool>(failed));
+        REQUIRE(failed.captureFailed);
+        REQUIRE(engine->getStateCaptureFailures().contains(id));
+        REQUIRE(engine->getSessionSaveStatus().error.isEmpty());
+
         lightHostModern::DiskSessionStorage storage(settings.getFile());
         const auto primary = storage.read(lightHostModern::SessionStorage::Slot::primary);
         String error;
         const auto document = lightHostModern::SessionCodec::decode(primary.bytes, error);
-        require(document && document->instances.records.size() == 1
-            && document->instances.records.front().lastValidState == durableState
-            && document->instances.records.front().customName == "Preserved chain edit",
-            "Failed capture did not preserve the last valid state and independent chain changes on disk");
+        REQUIRE(document);
+        REQUIRE(document->instances.records.size() == 1);
+        REQUIRE(document->instances.records.front().lastValidState == durableState);
+        REQUIRE(document->instances.records.front().customName == "Preserved chain edit");
     }
 
     auto restored = std::make_unique<AudioEngine>(false, true);
     auto& format = installFormat(*restored);
     restored->loadActivePlugins();
-    require(format.instance && format.instance->getGain() == durableGain, "The previous valid state did not reload");
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(format.instance->getGain() == durableGain);
     format.instance->editGain(newestGain);
-    require(static_cast<bool>(restored->flushSession()) && restored->getStateCaptureFailures().isEmpty()
-        && restored->getPluginInstances().front().lastValidState != durableState,
-        "A successful capture did not restore normal flushing");
+    REQUIRE(static_cast<bool>(restored->flushSession()));
+    REQUIRE(restored->getStateCaptureFailures().isEmpty());
+    REQUIRE(restored->getPluginInstances().front().lastValidState != durableState);
 }
 
-void verifyDirtyCaptureDuringFlushRequiresRetry()
+TEST_CASE("a throwing state capture fails flush and preserves the recoverable session", "[plugin-autosave][unit]")
 {
-    const auto directory = File::getSpecialLocation(File::tempDirectory).getChildFile("lhm-dirty-flush-" + Uuid().toString());
-    struct Cleanup { File directory; ~Cleanup() { directory.deleteRecursively(); } } cleanup{directory};
-    require(directory.createDirectory().wasOk(), "Could not create an isolated dirty-flush directory");
-    ApplicationProperties isolatedProperties;
-    properties = &isolatedProperties;
-    PropertiesFile::Options options;
-    options.applicationName = "LightHostModern";
-    options.filenameSuffix = ".settings";
-    options.folderName = directory.getFullPathName();
-    isolatedProperties.setStorageParameters(options);
-    auto& settings = *isolatedProperties.getUserSettings();
-    settings.setValue("audioSelectionSuspended", true);
+    verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::throws);
+}
+
+TEST_CASE("an oversized state capture fails flush and preserves the recoverable session", "[plugin-autosave][unit]")
+{
+    verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::oversized);
+}
+
+TEST_CASE("a dirty notification during in-process capture makes flush incomplete until a retry persists the latest state",
+    "[plugin-autosave][unit]")
+{
+    ScopedTestProfile profile("lhm-dirty-flush-");
+    auto& settings = profile.settings();
 
     constexpr int durableGain = 2, newestGain = 4;
     const auto readPrimaryGain = [&] {
@@ -471,10 +491,11 @@ void verifyDirtyCaptureDuringFlushRequiresRetry()
         const auto primary = storage.read(lightHostModern::SessionStorage::Slot::primary);
         String error;
         const auto document = lightHostModern::SessionCodec::decode(primary.bytes, error);
-        require(document && document->instances.records.size() == 1, "Could not decode the persisted session");
+        REQUIRE(document);
+        REQUIRE(document->instances.records.size() == 1);
         MemoryBlock state;
-        require(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state)
-            && state.getSize() == sizeof(int), "Could not decode the persisted plugin state");
+        REQUIRE(lightHostModern::decodePluginState(document->instances.records.front().lastValidState, state));
+        REQUIRE(state.getSize() == sizeof(int));
         int saved = 0;
         std::memcpy(&saved, state.getData(), sizeof(saved));
         return saved;
@@ -484,49 +505,31 @@ void verifyDirtyCaptureDuringFlushRequiresRetry()
         auto engine = std::make_unique<AudioEngine>(false, true);
         auto& format = installFormat(*engine);
         engine->getKnownPluginList().addType(fixtureDescription());
-        require(engine->addKnownPluginByIndex(0) && format.instance, "Could not load the dirty-capture fixture");
+        REQUIRE(engine->addKnownPluginByIndex(0));
+        REQUIRE(format.instance != nullptr);
         format.instance->editGain(durableGain);
-        require(static_cast<bool>(engine->flushSession()), "Could not flush the initial plugin state");
+        REQUIRE(static_cast<bool>(engine->flushSession()));
 
         format.instance->staleCaptureGain = durableGain;
         format.instance->dirtyTargetGain = newestGain;
         format.instance->captureMode = SlowStatePlugin::CaptureMode::dirtyDuringCapture;
 
         const auto firstFlush = engine->flushSession();
-        require(!firstFlush && firstFlush.captureFailed, "Flush reported success while newer plugin state was pending");
-        require(engine->getStateCaptureFailures().isEmpty() && engine->getSessionSaveStatus().error.isEmpty(),
-            "Incomplete capture was misclassified as a capture exception or storage failure");
-        require(readPrimaryGain() == durableGain, "Incomplete capture did not keep the prior durable session readable");
+        REQUIRE_FALSE(static_cast<bool>(firstFlush));
+        REQUIRE(firstFlush.captureFailed);
+        REQUIRE(engine->getStateCaptureFailures().isEmpty());
+        REQUIRE(engine->getSessionSaveStatus().error.isEmpty());
+        REQUIRE(readPrimaryGain() == durableGain);
 
         format.instance->captureMode = SlowStatePlugin::CaptureMode::normal;
         const auto secondFlush = engine->flushSession();
-        require(static_cast<bool>(secondFlush), "Second explicit flush did not succeed after the plugin stabilized");
-        require(readPrimaryGain() == newestGain, "Second explicit flush did not persist the latest plugin state");
+        REQUIRE(static_cast<bool>(secondFlush));
+        REQUIRE(readPrimaryGain() == newestGain);
     }
 
     auto restored = std::make_unique<AudioEngine>(false, true);
     auto& format = installFormat(*restored);
     restored->loadActivePlugins();
-    require(format.instance && format.instance->getGain() == newestGain, "Reopening did not restore the flushed latest state");
-}
-}
-
-ApplicationProperties& getAppProperties() { return *properties; }
-void lightHostModernLog(const String&) {}
-void setLightHostModernCrashContext(const String&) {}
-void clearLightHostModernCrashContext() {}
-
-int main()
-{
-    ScopedJuceInitialiser_GUI juce;
-    scenarios::Runner tests;
-    tests.run("slow automatic plugin capture stays pending while the device is attached and saves the latest edit after close", verifyDeferredAutosave);
-    tests.run("an unsolicited driver restart republishes Chain routing for a changed input mask", verifyDriverRestartRemapsChain);
-    tests.run("a throwing state capture fails flush and preserves the recoverable session",
-        [] { verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::throws); });
-    tests.run("an oversized state capture fails flush and preserves the recoverable session",
-        [] { verifyCaptureFailurePreservesSession(SlowStatePlugin::CaptureMode::oversized); });
-    tests.run("a dirty notification during in-process capture makes flush incomplete until a retry persists the latest state",
-        verifyDirtyCaptureDuringFlushRequiresRetry);
-    return tests.result();
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(format.instance->getGain() == newestGain);
 }
