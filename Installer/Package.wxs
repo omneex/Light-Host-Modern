@@ -1,0 +1,40 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="LightHostModern" Manufacturer="$(var.Publisher)"
+           Version="$(var.ProductVersion)" ProductCode="$(var.ProductCode)"
+           UpgradeCode="DFBCD0E9-84C5-4423-8CEB-628A48AF6A49" Scope="perMachine">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A later version of LightHostModern is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/omneex/Light-Host-Modern" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ForkPublisherFolder" Name="omneex">
+        <Directory Id="INSTALLFOLDER" Name="LightHostModern">
+          <Component Id="HostExecutableComponent">
+            <File Id="HostExecutable" Source="!(bindpath.Runtime)\LightHostModern.exe">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="LightHostModern (omneex)"
+                        Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+            </File>
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Runtime" Title="LightHostModern">
+      <ComponentRef Id="HostExecutableComponent" />
+      <ComponentGroupRef Id="RuntimeFiles" />
+    </Feature>
+  </Package>
+  <Fragment>
+    <ComponentGroup Id="RuntimeFiles" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.Runtime)\**">
+        <Exclude Files="!(bindpath.Runtime)\LightHostModern.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
