@@ -227,6 +227,7 @@ IsolatedHostFixture::~IsolatedHostFixture() noexcept
                 RequestOptions quitOptions;
                 quitOptions.session = hostSession_;
                 quitOptions.timeoutMs = 1500;
+                quitOptions.protocolVersion = options_.protocolVersion;
                 (void) sendHostRequest(pipeName_, "quit-host", {}, quitOptions);
                 waitForExit(2500);
             }
@@ -549,6 +550,7 @@ void IsolatedHostFixture::start(const std::vector<std::wstring>& extraArgs, DWOR
 
     RequestOptions helloOptions;
     helloOptions.timeoutMs = 5000;
+    helloOptions.protocolVersion = options_.protocolVersion;
     const auto hello = sendHostRequest(pipeName_, "hello", {}, helloOptions);
     hostSession_ = hello["hostSession"].toString();
     if (hostSession_.isEmpty())
@@ -598,6 +600,7 @@ DWORD IsolatedHostFixture::stop(DWORD shutdownTimeoutMs)
         RequestOptions quitOptions;
         quitOptions.session = hostSession_;
         quitOptions.timeoutMs = 5000;
+        quitOptions.protocolVersion = options_.protocolVersion;
         const auto accepted = sendHostRequest(pipeName_, "quit-host", {}, quitOptions);
         const auto status = accepted["status"].toString();
         if (status != "ok" && status != "operation")

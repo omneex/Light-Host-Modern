@@ -42,6 +42,7 @@ struct HostFixtureOptions
     std::filesystem::path profileRoot;
     std::filesystem::path hostExecutable;
     bool passNoAudioFlag = true;
+    int protocolVersion = defaultProtocolVersion;
     bool autoStart = false;
     bool cleanupOnDestroy = true;
     DWORD startupTimeoutMs = 30000;

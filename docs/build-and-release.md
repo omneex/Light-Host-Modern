@@ -73,6 +73,15 @@ CTest regression executables are enabled by default (`BUILD_TESTING=ON`). After 
 ```powershell
 ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure
 ctest --test-dir out/build/windows-vs2022 -C Release -L unit --output-on-failure
+ctest --test-dir out/build/windows-vs2022 -C Release -L integration --output-on-failure
+```
+
+The integration label runs isolated host processes. Opt-in tests are excluded from ordinary CTest discovery. Run `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe` with `[.hardware]`, `[.package]`, `[.real-plugin]`, or `[.benchmark]` to select a category. Narrow hardware filters include `[callback-measurement]`, `[hardware-validation]`, and `[isolated-audio]`. Hardware results depend on the device and system load. Set `LIGHTHOST_HARDWARE_BACKENDS` or `LIGHTHOST_ISOLATED_AUDIO_BACKENDS` to choose backends, and `LIGHTHOST_ISOLATED_AUDIO_ASIO_DEVICE` when selecting ASIO. Portable update tests use `LIGHTHOST_PORTABLE_PACKAGE_DIRECTORY` and optionally `LIGHTHOST_PORTABLE_EXPECTED_VERSION`. Set `LIGHTHOST_REAL_PLUGIN_METADATA_CACHE` to override the identity test's default cache. Output directory and other test-specific overrides are named in the corresponding `Tests/Integration` source.
+
+```powershell
+$env:LIGHTHOST_PORTABLE_PACKAGE_DIRECTORY = 'C:\packages\release'
+& '.\out\build\windows-vs2022\Release\LightHostModernIntegrationTests.exe' '[.package]'
+& '.\out\build\windows-vs2022\Release\LightHostModernIntegrationTests.exe' '[callback-measurement]'
 ```
 
 CTest covers IPC and transport, device policy/recovery, session and profile data, routing and realtime processing, scanner behavior, update validation and isolated-worker failures. Some tests start fixture worker processes or write temporary files; these are not UI automation or a real-device session. Passing CTest does not establish the results of the separate PowerShell integration, real-plugin, hardware or installer lifecycle suites. Build the full targets before running CTest; a build made only with `-ApplicationOnly` may not have current test executables.

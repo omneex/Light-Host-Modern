@@ -399,6 +399,34 @@ if(BUILD_TESTING)
             bcrypt
             shell32)
 
+    add_executable(LightHostModernIntegrationTests
+        Tests/Integration/BackgroundReleaseIntegrationTests.cpp
+        Tests/Integration/CallbackMeasurementIntegrationTests.cpp
+        Tests/Integration/HardwareIntegrationTests.cpp
+        Tests/Integration/HostCommandConcurrencyTests.cpp
+        Tests/Integration/InstanceIntegrationTests.cpp
+        Tests/Integration/IsolatedAudioIntegrationTests.cpp
+        Tests/Integration/IsolatedHostIntegrationTests.cpp
+        Tests/Integration/MeterTransportIntegrationTests.cpp
+        Tests/Integration/MixerIntegrationTests.cpp
+        Tests/Integration/PluginPreferencesIntegrationTests.cpp
+        Tests/Integration/PortableUpdateIntegrationTests.cpp
+        Tests/Integration/ProfileDigestBenchmarkTests.cpp
+        Tests/Integration/ProfileEditIsolationTests.cpp
+        Tests/Integration/ProfileIntegrationTests.cpp
+        Tests/Integration/RealPluginIdentityIntegrationTests.cpp
+        Tests/Integration/ScanIntegrationTests.cpp
+        Tests/Integration/SessionIntegrationTests.cpp
+        Tests/Integration/SettingsResetIntegrationTests.cpp
+        Tests/Integration/StateIntegrationTests.cpp)
+    target_link_libraries(LightHostModernIntegrationTests PRIVATE LightHostModernIntegrationHarness Catch2::Catch2WithMain)
+    add_dependencies(LightHostModernIntegrationTests
+        LightHostModern LightHostModernUpdateHelperBaselineFixture LHFixture_VST3)
+    catch_discover_tests(LightHostModernIntegrationTests
+        TEST_SPEC "[integration]"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "integration" TIMEOUT 180)
+
     add_executable(LightHostModernIntegrationHarnessTests Tests/IntegrationHarnessTests.cpp)
     target_link_libraries(LightHostModernIntegrationHarnessTests
         PRIVATE
@@ -463,10 +491,10 @@ if(BUILD_TESTING)
         DISCOVERY_MODE PRE_TEST
         PROPERTIES LABELS "unit" TIMEOUT 100
                    ENVIRONMENT "LIGHTHOST_WORKER_FIXTURE=$<TARGET_FILE:LightHostModernWorkerFixture>")
-    # Opt-in isolated real-plugin probe invoked per module by Tests/IsolatedRealPluginTests.ps1.
-    # Stays EXCLUDE_FROM_ALL without catch_discover_tests to keep CTest self-contained and preserve its JSON CLI contract.
-    add_executable(LightHostModernIsolatedRealPluginTests EXCLUDE_FROM_ALL Tests/IsolatedRealPluginTests.cpp)
-    target_link_libraries(LightHostModernIsolatedRealPluginTests PRIVATE LightHostModernCore)
+    # Opt-in batch and per-module JSON runner; deliberately excluded from CTest discovery.
+    add_executable(LightHostModernIsolatedRealPluginTests EXCLUDE_FROM_ALL
+        Tests/IsolatedRealPluginTests.cpp Tests/IsolatedRealPluginBatchTests.cpp)
+    target_link_libraries(LightHostModernIsolatedRealPluginTests PRIVATE LightHostModernCore Catch2::Catch2)
     target_include_directories(LightHostModernIsolatedRealPluginTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     add_dependencies(LightHostModernIsolatedRealPluginTests LightHostModernWorker)
 endif()

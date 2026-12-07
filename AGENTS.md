@@ -20,7 +20,7 @@ Use C++17 for the host and C++20 for WinUI. Match surrounding indentation. Tabs 
 
 ## Testing
 
-After a full Release build, run `ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure`. Follow the `*Tests.cpp` pattern for native regressions, register them in `CMakeLists.txt`, and cover the changed behavior. Run `& '.\Tests\CheckPowerShellSyntax.ps1'` after editing scripts. For integration or UI changes, run the relevant PowerShell suite with an isolated test profile. WinUI automation uses `winapp ui`.
+After a full Release build, run `ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure`. Use `-L unit` for unit tests and `-L integration` for isolated host integration tests. Opt-in Catch2 tests run through `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe` with a tag such as `[.hardware]`, `[.package]`, `[.real-plugin]`, or `[.benchmark]`; see [Build and release](docs/build-and-release.md) for inputs and narrower filters. Hardware tests require suitable audio devices. Follow the `*Tests.cpp` pattern for native regressions, register them in `CMakeLists.txt`, and cover the changed behavior. Run `& '.\Tests\CheckPowerShellSyntax.ps1'` after editing scripts. For host integration changes, run the relevant CTest integration cases. Run the relevant remaining PowerShell UI or orchestration suite with an isolated test profile for those changes. WinUI automation uses `winapp ui`.
 
 ## Commits and Pull Requests
 

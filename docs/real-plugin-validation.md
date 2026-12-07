@@ -56,13 +56,18 @@ Build `LightHostModernIsolatedRealPluginTests` and the Release worker, then pass
 existing plugin paths to the opt-in runner. It does not download plugins.
 
 ```powershell
-cmake --build out/build/windows-vs2022 --config Release --target LightHostModernIsolatedRealPluginTests LightHostModernWorker
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File Tests/IsolatedRealPluginTests.ps1 -PluginPaths "C:\YOUR PLUGINS\Example.vst3" -Format VST3
+cmake --build out/build/windows-vs2022 --config Release --target LightHostModernIsolatedRealPluginTests
+$env:LIGHTHOST_ISOLATED_REAL_PLUGIN_PATHS = ConvertTo-Json -Compress -InputObject @('C:\YOUR PLUGINS\Example.vst3')
+& 'out/build/windows-vs2022/Release/LightHostModernIsolatedRealPluginTests.exe' '[.real-plugin]'
 ```
 
-`-BuildDirectory` selects a different native build tree; `-TimeoutSeconds` defaults
-to 120 per plugin. Reports are written to unique folders under
-`out/isolated-real-plugins/`. The checks cover worker loading, editor lifecycle,
+`LIGHTHOST_ISOLATED_REAL_PLUGIN_PATHS` is a JSON array of module paths. Set
+`LIGHTHOST_ISOLATED_REAL_FORMAT` to select the format (default `VST3`),
+`LIGHTHOST_TEST_BUILD_DIR` to select a Release build tree, and
+`LIGHTHOST_ISOLATED_REAL_TIMEOUT_SECONDS` to change the per-plugin deadline
+(default 120 seconds). `LIGHTHOST_WORKER_EXE` overrides the worker path and
+`LIGHTHOST_ISOLATED_REAL_OUTPUT_DIRECTORY` selects a new report directory.
+By default, reports are written to unique folders under `out/isolated-real-plugins/`. The checks cover worker loading, editor lifecycle,
 synthetic audio, state capture and restore. They do not open a real audio device
 or establish long-session compatibility. See [process isolation](plugin-isolation.md)
 for its runtime limits.
