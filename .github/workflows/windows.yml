@@ -40,16 +40,17 @@ jobs:
         shell: pwsh
         run: ./Tests/CheckPowerShellSyntax.ps1
       - name: Build, test, and create packages
-        shell: pwsh
+        # MSBuild launches Windows PowerShell; preserve its compatible PSModulePath.
+        shell: powershell
         run: '& "./Utilities/Build Release.ps1" -Configuration Release -Platform x64 -EnableVst2 ON -Vst2Provider XAYMAR -OutputDirectory out/ci-inspection'
       - name: Inspect packages
         id: inspect
-        shell: pwsh
+        shell: powershell
         run: |
           $match = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(LightHostModern VERSION ([0-9]+\.[0-9]+\.[0-9]+)')
           if (!$match.Success) { throw 'Project version not found.' }
           & ./Tests/PackageInspectionTests.ps1 -PackageDirectory out/ci-inspection -ExpectedVersion $match.Groups[1].Value
-          "version=$($match.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          "version=$($match.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Gather release files
         shell: pwsh
         env:

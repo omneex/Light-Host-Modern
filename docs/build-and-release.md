@@ -16,13 +16,14 @@ version in `CMakeLists.txt`, `Utilities/Build Release.ps1`, WinUI `Version.rc`,
 stable `vX.Y.Z` tag pointing to that commit. The release workflow checks the tag
 and source versions, builds and tests, and publishes the MSI, portable ZIP,
 metadata and checksums from that run with generated notes. It refuses to replace
-an existing release. If creation fails, inspect GitHub for an incomplete draft;
-review its assets and complete or delete the draft manually before retrying.
+an existing release. If creation fails, review the release and its assets on
+GitHub. To retry, delete only an incomplete draft and retain the tag; a completed
+release must be handled manually.
 
-Hosted builds have no signing credentials: packages are unsigned and require
-manual download and installation. They have no signed update manifest. This fork
-does not supply automatic updates: release discovery and production trust remain
-configured for upstream. Publishing these assets does not change that trust.
+Hosted builds produce unsigned packages for manual download and installation,
+without a signed update manifest. Release discovery and production trust remain
+configured for upstream, so the fork's published packages do not enable automatic
+updates.
 
 LightHostModern has two native build systems: CMake builds the JUCE host and its helpers, while MSBuild builds the C++/WinRT WinUI shell. The build helpers stage the self-contained UI beside the host. This guide describes version 2.0.0; CMake, WinUI manifests, About, the updater and package metadata use that version.
 
