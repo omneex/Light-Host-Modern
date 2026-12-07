@@ -1,6 +1,6 @@
 param(
     [string]$HostExecutable = "$PSScriptRoot\..\out\build\windows-vs2022\LightHostModern_artefacts\Release\LightHostModern.exe",
-    [string]$FixtureWriter = "$PSScriptRoot\..\out\build\windows-vs2022\Release\LightHostModernPluginInstanceTests.exe"
+    [string]$FixtureWriter = "$PSScriptRoot\..\out\build\windows-vs2022\Release\LightHostModernTestTool.exe"
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\HostProtocol.ps1"
@@ -80,7 +80,7 @@ try {
     if ((Get-FileHash -LiteralPath $sessionFile).Hash -ne $durableHash) { throw 'Safe mode overwrote the saved session.' }
     $evidence.Add('Safe mode preserves ordered records and file bytes')
 
-    $sessionUtility=Join-Path (Split-Path $FixtureWriter -Parent) 'LightHostModernSessionTests.exe'
+    $sessionUtility=Join-Path (Split-Path $FixtureWriter -Parent) 'LightHostModernTestTool.exe'
     & $sessionUtility --mark-session-failed $settings
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare a valid failed-load marker.' }
     $marked=Get-Content -LiteralPath $sessionFile -Raw -Encoding UTF8 | ConvertFrom-Json

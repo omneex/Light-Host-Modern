@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 . "$PSScriptRoot/HostProtocol.ps1"
 $repo=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 $testRoot=Join-Path $repo 'out/test-profiles'
@@ -7,7 +7,7 @@ foreach($stateBytes in @(4,16777216)) {
  $name='profile-digest-benchmark-'+[guid]::NewGuid().ToString('N');$directory=Join-Path $testRoot $name
  New-Item -ItemType Directory -Force -Path $directory|Out-Null
  $settings=Join-Path $directory 'LightHostModern.settings'
- & (Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernPluginInstanceTests.exe') --write-ui-fixture $settings 1
+ & (Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernTestTool.exe') --write-ui-fixture $settings 1
  [xml]$xml=Get-Content $settings -Raw -Encoding UTF8
  $xml.SelectSingleNode('//INSTANCE/STATE').InnerText=[string]$stateBytes+'.'+('.'*[int][Math]::Ceiling($stateBytes*8/6))
  $xml.Save($settings)

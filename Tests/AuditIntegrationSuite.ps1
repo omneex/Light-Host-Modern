@@ -28,7 +28,7 @@ foreach($script in @('ProfileIntegrationTests.ps1','InstanceIntegrationTests.ps1
     'StateIntegrationTests.ps1','ScanIntegrationTests.ps1','ProfileEditIsolationTests.ps1','MixerIntegrationTests.ps1','IsolatedHostIntegrationTests.ps1')){
     Run $script @('-HostExecutable',$hostPath)
 }
-Run PluginPreferencesIntegrationTests.ps1 @('-HostExecutable',$hostPath,'-FixtureExecutable',"$PSScriptRoot/../out/build/windows-vs2022/Release/LightHostModernPluginInstanceTests.exe",'-OutputDirectory','out/test-profiles')
+Run PluginPreferencesIntegrationTests.ps1 @('-HostExecutable',$hostPath,'-FixtureExecutable',"$PSScriptRoot/../out/build/windows-vs2022/Release/LightHostModernTestTool.exe",'-OutputDirectory','out/test-profiles')
 if($IncludeUi){
     Run ChainAuditUiTests.ps1 @('-EntryPoint',$hostPath,'-ExerciseDeviceModal')
     Run UiLifetimeIntegrationTests.ps1 @('-HostExecutable',$hostPath,'-OutputDirectory',(Join-Path $output 'ui-lifetime'))

@@ -61,7 +61,7 @@ Scenario 'Versioned portable includes verified launcher, host, worker, WinUI, sc
                 Assert ($digest -eq $file.sha256) "Payload hash mismatch: $($file.path)"
             }
         }finally{$sha.Dispose()}
-        Assert (@($names | Where-Object { $_ -match '(?i)Dragonfly|LightHostModern[^/]*Tests|(^|/)(Tests|fixtures|test-profiles|obj|AppX)/|\.(vst3|clap)$' }).Count -eq 0) 'Test material or duplicate output in portable payload'
+        Assert (@($names | Where-Object { $_ -match '(?i)Dragonfly|LightHostModern[^/]*(Tests|TestTool|ScanWorkerFixture)|(^|/)(Tests|fixtures|test-profiles|obj|AppX)/|\.(vst3|clap)$' }).Count -eq 0) 'Test material or duplicate output in portable payload'
         Assert (@($names | Where-Object { $_ -match '(?i)\.(pfx|p12|key|pem|pvk|snk|appxrecipe|pdb)$|BaselineFixture' }).Count -eq 0) 'Private key material, build metadata or helper fixture in portable payload'
         $release = Read-ZipText ($prefix+'release-info.json') | ConvertFrom-Json
         Assert ($release.version -eq $ExpectedVersion -and $release.platform -eq 'x64' -and $release.entryPoint -eq 'LightHostModern.exe') 'Unexpected portable manifest'
@@ -137,8 +137,8 @@ Scenario 'Staging rejects a stale WinUI record before touching its destination' 
     } finally { [IO.File]::WriteAllBytes($stampPath, $original) }
 }
 Scenario 'Production portable engine prepares and applies the real ZIP with transient test-only trust' {
-    $runner=Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernUpdateTests.exe'
-    $p=Start-Process $runner -ArgumentList ('"'+(Join-Path $root $portableName)+'"') -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $root 'real-portable-apply.log') -RedirectStandardError (Join-Path $root 'real-portable-apply.error.log')
+    $runner=Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernTestTool.exe'
+    $p=Start-Process $runner -ArgumentList ('--verify-portable-package "'+(Join-Path $root $portableName)+'"') -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $root 'real-portable-apply.log') -RedirectStandardError (Join-Path $root 'real-portable-apply.error.log')
     $null=$p.Handle
     Assert ($p.WaitForExit(180000)) 'Actual ZIP prepare/apply/rollback timed out; inspect the test process and log before continuing'
     Assert ($p.ExitCode -eq 0) 'Actual ZIP failed prepare/apply/rollback; see real-portable-apply.log'

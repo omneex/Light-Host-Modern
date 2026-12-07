@@ -1,6 +1,6 @@
 param(
     [string] $HostExecutable = "$PSScriptRoot\..\out\build\windows-vs2022\LightHostModern_artefacts\Release\LightHostModern.exe",
-    [string] $FixtureWriter = "$PSScriptRoot\..\out\build\windows-vs2022\Release\LightHostModernPluginInstanceTests.exe"
+    [string] $FixtureWriter = "$PSScriptRoot\..\out\build\windows-vs2022\Release\LightHostModernTestTool.exe"
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\HostProtocol.ps1"
