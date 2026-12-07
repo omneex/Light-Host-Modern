@@ -119,6 +119,8 @@
 
   <ItemGroup>
     <Manifest Include="$(IntDir)app.manifest" />
+    <AppxManifest Include="$(IntDir)Package.appxmanifest" />
+    <None Include="Package.appxmanifest.in" />
     <None Include="app.manifest.in" />
     <None Include="packages.config" />
   </ItemGroup>
