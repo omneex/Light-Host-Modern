@@ -88,19 +88,28 @@ inline juce::var verifySignedArtifact(const std::filesystem::path& operation,con
 inline juce::var verifyPayload(const std::filesystem::path& root,const PayloadRef& ref,bool initial=false,UpdateTrust trust={})
 {
     require(!ref.empty(),"package_incomplete");const std::filesystem::path path=extendedFilePath(root/L"versions"/ref.id.toWideCharPointer());noReparsePath(path);
-    require(fileDigest(path/L"payload-manifest.json")==normalizedDigest(ref.inventoryHash.toWideCharPointer()),"checksum_mismatch");
-    const auto manifest=readObject(path/L"payload-manifest.json");
+    const auto regularFile = [&](const std::filesystem::path& file) {
+        noReparsePath(file);
+        require(std::filesystem::is_regular_file(file), "package_incomplete");
+    };
+    const auto inventory = path / L"payload-manifest.json";
+    regularFile(inventory);
+    require(fileDigest(inventory)==normalizedDigest(ref.inventoryHash.toWideCharPointer()),"checksum_mismatch");
+    const auto manifest=readObject(inventory);
     require((int)manifest["formatVersion"]==1&&manifest["platform"].toString()=="x64"
         &&parseVersion(manifest["version"].toString().toWideCharPointer()).has_value(),"metadata_invalid");
     if(!initial) {
-        const auto signedManifest=verifySignedManifest(readSmallFile(path/L".update-manifest.json"),readSmallFile(path/L".update-manifest.sig",16384),trust);
+        const auto signedPath = path / L".update-manifest.json", signaturePath = path / L".update-manifest.sig";
+        regularFile(signedPath);
+        regularFile(signaturePath);
+        const auto signedManifest=verifySignedManifest(readSmallFile(signedPath),readSmallFile(signaturePath,16384),trust);
         require(normalizedDigest(signedManifest["portableInventorySha256"].toString().toWideCharPointer())==normalizedDigest(ref.inventoryHash.toWideCharPointer())
             &&parseVersion(signedManifest["version"].toString().toWideCharPointer())==parseVersion(manifest["version"].toString().toWideCharPointer()),"checksum_mismatch");
     }
     const auto* files=manifest["files"].getArray();require(files&&files->size()>0&&files->size()<=20000,"metadata_invalid");
     std::set<std::wstring> allowed;uint64_t size=0;
     for(const auto& entry:*files) {
-        const auto relative=payloadRelative(entry["path"].toString());const auto file=path/relative;noReparsePath(file);
+        const auto relative=payloadRelative(entry["path"].toString());const auto file=path/relative;regularFile(file);
         require(allowed.insert(entry["path"].toString().replaceCharacter('\\','/').toLowerCase().toWideCharPointer()).second,"metadata_invalid");
         const auto bytes=(juce::int64)entry["size"];require(bytes>=0&&uint64_t(bytes)<=maximumPackageBytes*4-size,"size_mismatch");size+=bytes;
         require(std::filesystem::file_size(file)==uint64_t(bytes)&&fileDigest(file)==normalizedDigest(entry["sha256"].toString().toWideCharPointer()),"checksum_mismatch");
@@ -120,6 +129,34 @@ class PortableStore
 {
     std::filesystem::path root;
     UpdateTrust trust;
+    std::optional<PortableState> readSlot(int slot, bool requireReadable = false) const {
+        const auto path = root / (slot ? L"portable-state-1.json" : L"portable-state-0.json");
+        std::string bytes;
+        try {
+            if (requireReadable) {
+                noReparsePath(path);
+                if (!std::filesystem::exists(path)) return {};
+            }
+            bytes = readSmallFile(path);
+        } catch (...) {
+            if (requireReadable) throw;
+            return {};
+        }
+        try {
+            const auto envelope = parseBoundedJson(juce::String::fromUTF8(bytes.data(), (int) bytes.size()));
+            require(envelope.isObject(), "metadata_invalid");
+            const auto body = envelope["body"].toString().toStdString();
+            Sha256 hash; hash.append(body.data(), body.size());
+            require(hash.finish() == normalizedDigest(envelope["sha256"].toString().toWideCharPointer()), "checksum_mismatch");
+            const auto value = parseBoundedJson(juce::String::fromUTF8(body.c_str()));
+            const auto sequence = (juce::int64) value["sequence"];
+            require(value.isObject() && sequence > 0, "metadata_invalid");
+            PortableState state{uint64_t(sequence), PayloadRef::parse(value["confirmed"]),
+                PayloadRef::parse(value["previous"]), PayloadRef::parse(value["candidate"]), (bool) value["launching"]};
+            require(!state.confirmed.empty(), "metadata_invalid");
+            return state;
+        } catch (...) { return {}; }
+    }
 public:
     explicit PortableStore(std::filesystem::path value,UpdateTrust trusted={}):root(extendedFilePath(value)),trust(trusted) {noReparsePath(root);}
     Handle lock() const {
@@ -131,17 +168,24 @@ public:
         try{const auto first=initial();verifyPayload(root,ref,ref.id==first.id&&ref.inventoryHash==first.inventoryHash,trust);return true;}catch(...){return false;}
     }
     PortableState load() const {
-        PortableState state;bool found=false;
-        for(int i=0;i<2;++i) try {
-            const auto envelope=readObject(root/(i?L"portable-state-1.json":L"portable-state-0.json"));
-            const auto body=envelope["body"].toString().toStdString();Sha256 hash;hash.append(body.data(),body.size());
-            require(hash.finish()==normalizedDigest(envelope["sha256"].toString().toWideCharPointer()),"checksum_mismatch");
-            const auto value=parseBoundedJson(juce::String::fromUTF8(body.c_str()));const auto seq=(juce::int64)value["sequence"];
-            require(value.isObject()&&seq>0,"metadata_invalid");if(found&&uint64_t(seq)<=state.sequence)continue;
-            PortableState candidate{uint64_t(seq),PayloadRef::parse(value["confirmed"]),PayloadRef::parse(value["previous"]),PayloadRef::parse(value["candidate"]),(bool)value["launching"]};
-            require(!candidate.confirmed.empty(),"metadata_invalid");state=candidate;found=true;
-        }catch(...){}
-        if(!found)state.confirmed=initial();return state;
+        const auto first = readSlot(0), second = readSlot(1);
+        if (first && (!second || first->sequence >= second->sequence)) return *first;
+        if (second) return *second;
+        PortableState state;
+        state.confirmed = initial();
+        return state;
+    }
+    bool repairProtected(const juce::String& id) const {
+        if (id == initial().id) return true;
+        const auto first = readSlot(0, true), second = readSlot(1, true);
+        const auto& active = first && (!second || first->sequence >= second->sequence) ? first : second;
+        if (active && id == active->candidate.id) return true;
+        // Both slots can supply a fallback. An older candidate alone may be
+        // the rejected attempt that the current descriptor already cleared.
+        const auto confirmedOrPrevious = [&](const auto& saved) {
+            return saved && (id == saved->confirmed.id || id == saved->previous.id);
+        };
+        return confirmedOrPrevious(first) || confirmedOrPrevious(second);
     }
     void save(PortableState& state) const {
         require(state.sequence<INT64_MAX-1,"metadata_invalid");juce::DynamicObject::Ptr value=new juce::DynamicObject;
