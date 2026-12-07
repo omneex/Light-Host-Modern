@@ -44,15 +44,67 @@ int main()
         require(lightHostModern::migratePreferences(old, current).wasOk() && current.loadFileAsString() == "newer-canonical-even-if-invalid", "Canonical data overwritten");
         // Simulate interruption after the durable manifest, before all files publish.
         const auto stage = current.getSiblingFile(current.getFileName() + ".identity-migration");
-        current.replaceWithText(old.loadFileAsString());
         require(stage.getChildFile("completed.json").moveFileTo(stage.getChildFile("manifest.json")), "Fixture manifest failed");
+        require(lightHostModern::migratePreferences(old, current).failed()
+            && current.loadFileAsString() == "newer-canonical-even-if-invalid"
+            && stage.getChildFile("manifest.json").existsAsFile(), "Committed migration overwrote conflicting canonical data");
+        require(current.replaceWithText(old.loadFileAsString()), "Restore matching canonical preferences");
         const auto recovery = current.getSiblingFile(current.getFileName() + ".session.json.bak");
         require(recovery.deleteFile(), "Fixture delete failed");
         recovery.getSiblingFile(recovery.getFileName() + ".copy-pending").replaceWithText("interrupted partial copy");
+        const auto legacyRecovery = old.getSiblingFile(old.getFileName() + ".session.json.bak");
+        require(legacyRecovery.replaceWithText("legacy changed after manifest commit"), "Fixture legacy edit failed");
         require(lightHostModern::migratePreferences(old, current).wasOk() && recovery.loadFileAsString() == "session .session.json.bak", "Interrupted publication not resumed");
+        require(legacyRecovery.loadFileAsString() == "legacy changed after manifest commit", "Committed resume overwrote legacy files");
         for (const auto& file : current.getParentDirectory().findChildFiles(File::findFiles, false, current.getFileName() + "*"))
             require(file.deleteFile(), "Fixture reset failed");
         require(lightHostModern::migratePreferences(old, current).wasOk() && !current.existsAsFile(), "Completed migration repeated after reset");
+        {
+            const auto legacy = root.getChildFile("provisional/old/Light Host Modern.settings");
+            const auto canonical = root.getChildFile("provisional/new/LightHostModern.settings");
+            const auto provisional = canonical.getSiblingFile(canonical.getFileName() + ".identity-migration");
+            require(legacy.getParentDirectory().createDirectory().wasOk() && provisional.createDirectory().wasOk(), "Create pre-manifest fixture");
+            const auto legacyBackup = legacy.getSiblingFile(legacy.getFileName() + ".session.json.bak");
+            const auto canonicalBackup = canonical.getSiblingFile(canonical.getFileName() + ".session.json.bak");
+            const auto manifestPending = provisional.getChildFile("manifest.pending");
+            require(legacy.replaceWithText("first preferences") && legacyBackup.replaceWithText("first sidecar")
+                && manifestPending.replaceWithText("interrupted manifest"), "Write pre-manifest fixture");
+            HANDLE blocked = CreateFileW(manifestPending.getFullPathName().toWideCharPointer(), GENERIC_READ,
+                0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            require(blocked != INVALID_HANDLE_VALUE, "Lock provisional manifest");
+            const auto interrupted = lightHostModern::migratePreferences(legacy, canonical);
+            CloseHandle(blocked);
+            require(interrupted.failed() && !provisional.getChildFile("manifest.json").existsAsFile()
+                && !canonical.existsAsFile() && !canonicalBackup.existsAsFile(), "Pre-manifest interruption published canonical files");
+            const auto frozenPreferences = provisional.getChildFile(canonical.getFileName());
+            const auto frozenBackup = provisional.getChildFile(canonicalBackup.getFileName());
+            require(frozenPreferences.loadFileAsString() == "first preferences"
+                && frozenBackup.loadFileAsString() == "first sidecar", "Interrupted preparation did not freeze both files");
+            require(canonicalBackup.replaceWithText("canonical recovery takes precedence")
+                && lightHostModern::migratePreferences(legacy, canonical).wasOk()
+                && canonicalBackup.loadFileAsString() == "canonical recovery takes precedence"
+                && !canonical.existsAsFile() && !provisional.getChildFile("manifest.json").existsAsFile()
+                && canonicalBackup.deleteFile(), "Provisional staging interfered with canonical precedence");
+
+            require(legacy.replaceWithText("newer preferences") && legacyBackup.replaceWithText("newer sidecar")
+                && frozenPreferences.getSiblingFile(frozenPreferences.getFileName() + ".copy-pending").replaceWithText("interrupted refresh"),
+                "Write retry fixture");
+            HANDLE writer = CreateFileW(legacyBackup.getFullPathName().toWideCharPointer(), GENERIC_WRITE,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            require(writer != INVALID_HANDLE_VALUE, "Open concurrent legacy writer fixture");
+            const auto busy = lightHostModern::migratePreferences(legacy, canonical);
+            CloseHandle(writer);
+            require(busy.failed() && !canonical.existsAsFile() && !canonicalBackup.existsAsFile()
+                && frozenPreferences.loadFileAsString() == "first preferences" && frozenBackup.loadFileAsString() == "first sidecar",
+                "A live legacy writer allowed partial staging or canonical publication");
+            const auto retry = lightHostModern::migratePreferences(legacy, canonical);
+            if (retry.failed()) throw std::runtime_error(retry.getErrorMessage().toStdString());
+            require(canonical.loadFileAsString() == "newer preferences" && canonicalBackup.loadFileAsString() == "newer sidecar"
+                && legacy.loadFileAsString() == "newer preferences" && legacyBackup.loadFileAsString() == "newer sidecar",
+                "Retry lost the new files or changed the originals");
+            require(frozenPreferences.loadFileAsString() == "newer preferences" && frozenBackup.loadFileAsString() == "newer sidecar"
+                && provisional.getChildFile("completed.json").existsAsFile(), "Retry did not commit the refreshed files");
+        }
         {
             const auto file = root.getChildFile("bounded.settings");
             const auto deep = String::repeatedString("<a>", 100000) + String::repeatedString("</a>", 100000);
