@@ -6,6 +6,7 @@ $portableLauncher = 'LightHostModernLauncher.exe'
 $runtimeDependencies = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
     "$winUiRuntime/Microsoft.WindowsAppRuntime.dll", "$winUiRuntime/Microsoft.UI.Xaml.dll",
     "$winUiRuntime/MainWindow.xbf", "$winUiRuntime/SettingsPageView.xbf", "$winUiRuntime/resources.pri",
+    "$winUiRuntime/Microsoft.UI.Xaml/Assets/map.html", "$winUiRuntime/Microsoft.UI.Xaml/Assets/NoiseAsset_256X256_PNG.png",
     "$winUiRuntime/msvcp140.dll", "$winUiRuntime/vcruntime140.dll", "$winUiRuntime/vcruntime140_1.dll")
 $msiUpgradeCode = '{DFBCD0E9-84C5-4423-8CEB-628A48AF6A49}'
 
@@ -105,6 +106,7 @@ function Get-StageInventory([string]$Root, [string]$Version) {
         $isWinUIRuntime = $winUiFile -and (
             $winUiFile -match '\.(dll|xbf|pri|mui)$' -or
             $winUiFile -match '^Assets/.+\.(png|ico)$' -or
+            $winUiFile -in @('Microsoft.UI.Xaml/Assets/map.html', 'Microsoft.UI.Xaml/Assets/NoiseAsset_256X256_PNG.png') -or
             $winUiFile -match '^Locales/[^/]+\.json$' -or $winUiFile -eq 'RestartAgent.exe'
         )
         $allowed = $path -in ($firstParty + @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt')) -or
