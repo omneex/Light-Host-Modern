@@ -1,86 +1,147 @@
-name: Windows build and package
+﻿name: Windows build and package
+
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      lifecycle:
+        description: Run clean MSI install, repair, and uninstall on the disposable runner
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+      source:
+        type: string
+        required: true
+    outputs:
+      stage-id:
+        value: ${{ jobs.build.outputs.stage-id }}
+      inventory-hash:
+        value: ${{ jobs.build.outputs.inventory-hash }}
+
 permissions:
   contents: read
+
 jobs:
   build:
+    name: Windows x64 Release
     runs-on: windows-2022
     timeout-minutes: 90
+    outputs:
+      stage-id: ${{ steps.upload-stage.outputs.artifact-id }}
+      inventory-hash: ${{ steps.inventory.outputs.sha256 }}
+    defaults:
+      run:
+        shell: powershell
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
-      - name: Ensure Visual Studio UWP C++ tools
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $component = 'Microsoft.VisualStudio.ComponentGroup.UWP.VC'
-          $vs = & $vswhere -latest -products * -version '[17.0,18.0)' -property installationPath
-          if (!$vs -or $LASTEXITCODE -ne 0) { throw 'Visual Studio 2022 was not found on the runner.' }
-          $installed = & $vswhere -products * -version '[17.0,18.0)' -requires $component -property installationPath
-          if ($vs -notin @($installed)) {
-            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
-            $process = Start-Process -FilePath $installer -ArgumentList @('modify', '--installPath', "`"$vs`"", '--add', $component, '--quiet', '--norestart') -Wait -PassThru -WindowStyle Hidden
-            if ($process.ExitCode -notin @(0, 3010)) { throw "Visual Studio installer failed ($($process.ExitCode)); inspect installer logs and runner image components." }
-            $installed = & $vswhere -products * -version '[17.0,18.0)' -requires $component -property installationPath
-            if ($vs -notin @($installed)) { throw 'v143 UWP C++ tools remain unavailable; inspect Visual Studio installer logs.' }
-          }
-      - name: Install WiX
-        shell: pwsh
-        run: |
-          dotnet tool install --tool-path tools/wix wix --version 5.0.2
-          if ($LASTEXITCODE -ne 0) { throw "WiX install failed: $LASTEXITCODE" }
-      - name: Check PowerShell syntax
-        shell: pwsh
-        run: ./Tests/CheckPowerShellSyntax.ps1
-      - name: Build, test, and create packages
-        # MSBuild launches Windows PowerShell; preserve its compatible PSModulePath.
-        shell: powershell
-        run: '& "./Utilities/Build Release.ps1" -Configuration Release -Platform x64 -EnableVst2 ON -Vst2Provider XAYMAR -OutputDirectory out/ci-inspection'
-      - name: Inspect packages
-        id: inspect
-        shell: powershell
-        run: |
-          $match = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(LightHostModern VERSION ([0-9]+\.[0-9]+\.[0-9]+)')
-          if (!$match.Success) { throw 'Project version not found.' }
-          & ./Tests/PackageInspectionTests.ps1 -PackageDirectory out/ci-inspection -ExpectedVersion $match.Groups[1].Value
-          "version=$($match.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - name: Gather release files
-        shell: pwsh
+      - name: Provision Visual Studio and report tool versions
+        run: ./.github/scripts/Initialize-Windows.ps1
+      - name: Validate version and checkout
+        id: version
         env:
-          VERSION: ${{ steps.inspect.outputs.version }}
+          SOURCE_SHA: ${{ inputs.source || github.sha }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:VERSION
-          $source = 'out/ci-inspection'
-          New-Item -ItemType Directory -Path out/ci-release -Force | Out-Null
-          foreach ($name in @("LightHostModern-$version-Setup.msi", "LightHostModern-v$version-Portable.zip", 'release-artifacts.json', 'SHA256SUMS.txt')) {
-            $path = Join-Path $source $name
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release file: $path" }
-            Copy-Item -LiteralPath $path -Destination out/ci-release
-          }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'VERSION must be a stable X.Y.Z version.' }
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw 'Unexpected build checkout.' }
+          "value=$version" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          New-Item -ItemType Directory -Path out/logs -Force | Out-Null
+      - name: Check PowerShell syntax
+        run: ./Tests/CheckPowerShellSyntax.ps1
+      - name: Restore WinUI dependencies
+        run: msbuild WinUI/LightHostModern.WinUI.sln -t:Restore -p:RestorePackagesConfig=true -bl:out/logs/winui-restore.binlog
+      - name: Configure native targets
+        run: cmake --preset windows-vs2022
+      - name: Build native targets
+        run: cmake --build --preset windows-vs2022-release
+      - name: Build WinUI shell
+        run: msbuild WinUI/LightHostModern.WinUI.sln -p:Configuration=Release -p:Platform=x64 -bl:out/logs/winui-build.binlog
+      - name: Run CTest
+        run: ctest --preset windows-vs2022-release
+      - name: Stage distribution runtime
+        run: |
+          $stage = Join-Path $PWD 'out/handoff/stage'
+          cmake --install out/build/windows-vs2022 --config Release --component Runtime --prefix $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Native staging failed.' }
+          msbuild WinUI/LightHostModern.WinUI/LightHostModern.WinUI.vcxproj -t:StageRuntime -p:Configuration=Release -p:Platform=x64 "-p:RuntimeStage=$stage" -bl:out/logs/winui-stage.binlog
+      - name: Inventory release stage
+        if: inputs.release
+        id: inventory
+        env:
+          SOURCE_SHA: ${{ inputs.source }}
+        run: |
+          ./Utilities/Distribution.ps1 -Mode RecordStage -Stage out/handoff/stage -OutputDirectory out/handoff/inventory -SourceSha $env:SOURCE_SHA
+          $hash = (Get-FileHash -LiteralPath out/handoff/inventory/stage-inventory.json).Hash
+          "sha256=$hash" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Upload release stage and inventory
+        if: inputs.release
+        id: upload-stage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-release
-          path: out/ci-release/*
+          name: release-stage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/handoff/
+          include-hidden-files: true
           if-no-files-found: error
-          overwrite: true
-      - name: Upload test diagnostics
+      - name: Build unsigned MSI and portable ZIP
+        if: "!inputs.release"
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          ./Utilities/Distribution.ps1 -Mode Build -Stage out/handoff/stage -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+          ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+      - name: Verify unsigned distributions
+        if: "!inputs.release"
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -Smoke
+      - name: Detect installer changes in the pull request
+        id: installer
+        if: github.event_name == 'pull_request' && !inputs.release
+        run: |
+          $paths = git diff --name-only 'HEAD^1' HEAD -- Installer Utilities/Distribution.ps1 Utilities/DistributionCommon.ps1 Tests/DistributionLifecycle.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compare the pull request merge commit to its base.' }
+          if ($paths) { 'changed=true' | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8 }
+      - name: Exercise fresh MSI install, repair, and uninstall
+        id: lifecycle
+        if: steps.installer.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.lifecycle && !inputs.release)
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: ./Tests/DistributionLifecycle.ps1 -CurrentMsi "out/packages/LightHostModern-$env:VERSION-Setup.msi" -OutputDirectory out/msi-lifecycle -DisposableComputerName $env:COMPUTERNAME
+      - name: Upload MSI lifecycle logs
+        if: always() && steps.lifecycle.outcome != '' && steps.lifecycle.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msi-lifecycle-${{ github.run_attempt }}
+          path: out/msi-lifecycle/
+          if-no-files-found: ignore
+      - name: Upload unsigned packages
+        if: "!inputs.release"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-unsigned-${{ steps.version.outputs.value }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            out/packages/LightHostModern-*-Setup.msi
+            out/packages/LightHostModern-v*-Portable.zip
+            out/packages/release-artifacts.json
+            out/packages/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-test-diagnostics
+          name: windows-test-diagnostics-${{ github.run_attempt }}
           path: |
-            out/build/windows-vs2022/Testing/Temporary/LastTest.log
-            out/build/windows-vs2022/Testing/Temporary/LastTestsFailed.log
-            out/ci-inspection/package-inspection-results.json
-            out/ci-inspection/real-portable-apply.log
-            out/ci-inspection/real-portable-apply.error.log
+            out/build/windows-vs2022/Testing/Temporary/*.log
+            out/**/*.binlog
+            out/**/*.log
           if-no-files-found: ignore
-          overwrite: true

@@ -1,274 +1,103 @@
-# Build and release
-
-## GitHub Actions and releases
-
-Pull requests, pushes to `main`, and manual Windows workflow runs build x64 Release,
-check PowerShell syntax, run CTest, and inspect the MSI and portable ZIP through
-`Build Release.ps1` and the package inspection suite. The workflow installs WiX
-5.0.2 and checks for the Visual Studio 2022 v143 UWP C++ tools. Download the
-`windows-release` artifact for the tested packages; failed CTest logs are uploaded
-when available. Hosted CI does not exercise physical audio, UI automation, real
-plugins, or the MSI install/upgrade/uninstall lifecycle.
-
-To publish, merge the intended commit to the default branch and synchronize the
-version in `CMakeLists.txt`, `Utilities/Build Release.ps1`, WinUI `Version.rc`,
-`Package.appxmanifest`, `app.manifest`, and `MainWindow`'s `APP_VERSION`. Push a
-stable `vX.Y.Z` tag pointing to that commit. The release workflow checks the tag
-and source versions, builds and tests, and publishes the MSI, portable ZIP,
-metadata and checksums from that run with generated notes. It refuses to replace
-an existing release. If creation fails, review the release and its assets on
-GitHub. To retry, delete only an incomplete draft and retain the tag; a completed
-release must be handled manually.
-
-Hosted builds produce unsigned packages for manual download and installation,
-without a signed update manifest. Release discovery and production trust remain
-configured for upstream, so the fork's published packages do not enable automatic
-updates.
-
-LightHostModern has two native build systems: CMake builds the JUCE host and its helpers, while MSBuild builds the C++/WinRT WinUI shell. The build helpers stage the self-contained UI beside the host. This guide describes version 2.0.0; CMake, WinUI manifests, About, the updater and package metadata use that version.
+﻿# Build and release
 
 ## Requirements
 
-- Windows 10 version 1809 or newer; Windows 11 is recommended.
-- Visual Studio 2022 with **Desktop development with C++** for the default `windows-vs2022` preset, which selects the Visual Studio 17 2022 generator. A different generator requires a matching preset.
-- MSVC v143 x64 toolchain and MSBuild, including UWP C++ x64 and base XAML build tools. Desktop C++ alone is insufficient. The WinUI project targets Windows SDK 10.0.26100.0.
-- Install both Windows SDK **10.0.22621.0** (the native CMake preset) and **10.0.26100.0** (the WinUI project). Using other versions requires changing those target settings explicitly.
-- CMake 3.22 or newer.
-- Git and network access for CMake dependency retrieval.
-- Windows App SDK / WinUI 3 tooling and the NuGet package manager component available through Visual Studio.
+Use Windows x64 with Visual Studio 2022 and import the repository's [.vsconfig](../.vsconfig) through Visual Studio Installer. It includes the native desktop and UWP C++ tools, NuGet, and Windows SDKs 10.0.22621.0 and 10.0.26100.0. Use CMake 3.22 or later, Git, Windows PowerShell 5.1, full Visual Studio MSBuild 17.x, and a .NET SDK that MSBuild can use for NuGet SDK resolution. The hosted workflow records the runner image and installed versions. WiX SDK and the WiX UI extension are restored by MSBuild at the versions in [the installer project](../Installer/LightHostModern.wixproj). A separate global WiX installation is unnecessary.
 
-`Build UI.ps1` and `Build Release.ps1` restore the exact versions listed in
-`packages.config` into `out/nuget/<package-id>/<version>` before compiling. They
-use Visual Studio's NuGet/MSBuild restore targets with a temporary download-only
-project, so rebuilding does not depend on an existing user cache or a separate
-.NET SDK. Network access to NuGet.org is required when these packages are absent.
-The helper checks the package metadata and every explicit NuGet import before
-the UI build starts. This is separate from `packages.config`'s traditional
-`ID.version` restore layout; a bare MSBuild `/restore` is insufficient here.
+Open Developer PowerShell for VS 2022 and run the commands from the repository root. NuGet restores the WinUI dependencies from the feed in [NuGet.Config](../NuGet.Config) into `WinUI/packages`. MSBuild runs WinUI tooling under Windows PowerShell. CMake restores pinned native source dependencies under the build tree and applies the repository's source patches.
 
-MSI packaging additionally needs the .NET SDK 8.0 or newer and
-WiX Toolset 5.0.2 (the version used for 2.0.0 packaging). Install it from the
-repository root, then run `Build Release.ps1`:
+## Build the host and WinUI shell
 
 ```powershell
-dotnet tool install --tool-path tools/wix wix --version 5.0.2
+msbuild WinUI/LightHostModern.WinUI.sln -t:Restore -p:RestorePackagesConfig=true
+cmake --preset windows-vs2022
+cmake --build --preset windows-vs2022-release
+msbuild WinUI/LightHostModern.WinUI.sln -p:Configuration=Release -p:Platform=x64
+ctest --preset windows-vs2022-release
 ```
 
-The release script finds `tools/wix/wix.exe` and resolves its required UI
-extension. WiX/.NET are packaging tools; building the native host and WinUI does
-not require this tool installation.
+[VERSION](../VERSION) sets the native, WinUI, and distribution versions. Each field is a canonical decimal integer. MSI limits the major and minor fields to 255 and the patch field to 65535. Windows four-part file versions append a zero. After changing only `VERSION`, rerun the build and staging commands to update the generated files. Use fresh stage and package directories when comparing versions.
 
-Default fetched dependencies are JUCE 8.0.13, Steinberg VST3 SDK `v3.8.0_build_66`, the pinned ASIO SDK revision, and Xaymar VST2 headers v0.4.0 when the `XAYMAR` provider is selected. CMake fixes their revisions or archive hash. The helpers prefer available source caches under `out/deps`; see [Licensing and corresponding source](licensing.md) for the pins and notices. The current CMake configuration resolves the selected VST2 provider even when VST2 hosting is `OFF`.
-
-## Build the host
-
-For a runnable development copy, use the numbered portable workflow below. Native
-intermediates stay under `out/build`; they are not manual-validation deliveries.
-
-From the repository root:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Windows.ps1"
-```
-
-This configures CMake, builds WinUI through `Build UI.ps1`, then builds the native targets. `-ApplicationOnly` limits the native build to the application and its dependencies; it does not build all regression executables. The helper compiles tests in a normal build but does not run CTest.
-
-Useful variants:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Windows.ps1" -Configuration Debug
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Windows.ps1" -EnableVst2 ON -Vst2Provider XAYMAR
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Windows.ps1" -EnableVst2 OFF
-```
-
-The default Release host output is:
-
-```text
-out\build\windows-vs2022\LightHostModern_artefacts\Release\LightHostModern.exe
-```
-
-## Build the WinUI shell
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build UI.ps1"
-```
-
-CTest regression executables are enabled by default (`BUILD_TESTING=ON`). After building Release:
-
-```powershell
-ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure
-```
-
-CTest covers IPC and transport, device policy/recovery, session and profile data, routing and realtime processing, scanner behavior, update validation and isolated-worker failures. Some tests start fixture worker processes or write temporary files; these are not UI automation or a real-device session. Passing CTest does not establish the results of the separate PowerShell integration, real-plugin, hardware or installer lifecycle suites. Build the full targets before running CTest; a build made only with `-ApplicationOnly` may not have current test executables.
-
-Build `WinUI\LightHostModern.WinUI\LightHostModern.WinUI.vcxproj` for x64 Debug or Release with MSBuild or Visual Studio. The release workflow copies the self-contained WinUI payload beside the JUCE host.
-
-The release WinUI payload is self-contained and is launched directly by the host. Isolated UI tests use the same executable through `Start-TestUi` in `Tests/HostProtocol.ps1`; `winapp ui` provides automation without registering a development package. Set `LIGHTHOST_TEST_BUILD_DIR` when testing a native build outside the default `out/build/windows-vs2022` directory.
+CTest runs isolated native unit and host integration tests. Use `ctest --preset windows-vs2022-release -L unit` or `-L integration` to narrow a run. Opt-in Catch2 cases live in `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe`. Run `--list-tests --list-tags` there to see cases such as `[.hardware]`, `[.real-plugin]`, `[.package]` and `[.benchmark]` supported by the checkout. See [real plugin validation](real-plugin-validation.md) and [performance validation](performance-validation.md) for fixture and benchmark instructions.
 
 ### Isolated global-control UI check
 
-After building the host and WinUI Release, run this from the repository root with `winapp` UI automation available:
+Run this from an interactive Windows desktop with `winapp` UI automation installed, after building the host and WinUI.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\WinUI\ui-tests-global-controls.ps1" -OutputDirectory "out\ui-global-controls"
 ```
 
-The script accepts `OutputDirectory`; it starts its own real host and UI through `Tests/StartIsolatedProfile.ps1`. It uses a new profile directory under `out/test-profiles`, requires the audio driver to remain closed, checks Running mute/bypass controls and keyboard focus, and reopens the UI against the same host. It then restarts the host using that same isolated directory without saving an operating profile: both flags return to the empty Default profile's values. This does not test restoring mute/bypass from a saved custom operating profile. The runner writes `results.json`, `profile.json`, `running.png` and `reopened.png` below the output directory and calls `StopIsolatedProfile.ps1` in cleanup. Do not launch a fake host, pass `-AppPid`, or attach this runner to a personal session.
+The script starts a real host and shell with a fresh isolated profile, checks the mute and bypass controls and keyboard focus, and reopens the shell against the same host. It writes results and screenshots below the output directory and shuts down its isolated host. See [persistence and recovery](persistence-and-recovery.md) for the behavior of an ordinary user profile.
 
 ## VST2 configuration
 
-`LIGHTHOST_ENABLE_VST2` accepts:
+`LIGHTHOST_ENABLE_VST2` selects `AUTO`, `ON`, or `OFF`. The Windows preset selects pinned Xaymar headers. To configure with known VST2 support required, use `cmake --preset windows-vs2022 -DLIGHTHOST_ENABLE_VST2=ON`. To use a local legacy SDK, set `LIGHTHOST_VST2_PROVIDER=LEGACY` and supply `LIGHTHOST_VST2_SDK_DIR`. The runtime **Enable VST2 plugins** setting controls use of VST2 hosting when it is present.
 
-- `AUTO` - enables VST2 when usable headers are available;
-- `ON` - requires VST2 and fails configuration if headers are unavailable;
-- `OFF` - builds without VST2 hosting.
+## Stage and package a distribution
 
-`LIGHTHOST_VST2_PROVIDER` accepts `XAYMAR` or `LEGACY`. A legacy SDK root can be supplied through `LIGHTHOST_VST2_SDK_DIR` or the matching environment variable.
-
-VST2 availability at compile time is separate from the runtime **Enable VST2 plugins** setting.
-
-## Run and recover locally
+Use an unused stage directory for each candidate.
 
 ```powershell
-$app = ".\dev-test\LightHostModern-build-0001\LightHostModern.exe"
-& $app
-& $app --debug
-& $app --safe-mode
+$stage = Join-Path $PWD 'out/stage'
+cmake --install out/build/windows-vs2022 --config Release --component Runtime --prefix $stage
+msbuild WinUI/LightHostModern.WinUI/LightHostModern.WinUI.vcxproj -t:StageRuntime -p:Configuration=Release -p:Platform=x64 "-p:RuntimeStage=$stage"
+
+$sha = git rev-parse HEAD
+./Utilities/Distribution.ps1 -Mode RecordStage -Stage $stage -OutputDirectory out/candidate -SourceSha $sha
+./Utilities/Distribution.ps1 -Mode VerifyStage -Stage $stage -OutputDirectory out/candidate -SourceSha $sha
+./Utilities/Distribution.ps1 -Mode Build -Stage $stage -OutputDirectory out/packages -SourceSha $sha
+./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $sha
+./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $sha -Smoke
 ```
 
-Use the number produced by your own development build. A normal launch uses the real user profile; `--safe-mode` is a recovery option, not profile isolation. Automated checks should use the isolated-profile helpers above. See [Persistence and recovery](persistence-and-recovery.md) for recovery options.
+The stage contains the native executables, self-contained WinUI shell, required runtime files, and licensing notices. Launch `out/stage/LightHostModern.exe` locally. Use `--safe-mode` for recovery. Automated smoke checks use an isolated profile.
 
-## Numbered development portables
+The two package files are `LightHostModern-X.Y.Z-Setup.msi` and `LightHostModern-vX.Y.Z-Portable.zip`. The output also includes `SHA256SUMS.txt` and `release-artifacts.json`. The installer establishes the new x64 per-machine omneex upgrade family. The portable ZIP extracts to a user-writable directory. Close the shell and host before replacing a portable. Extract the new contents into a fresh directory, launch them with the same Windows user, and retain the old directory until the replacement is verified.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Dev.ps1"
-```
+**Windows build and package** runs these commands on pull requests and main. Pull requests touching installer or packaging files also run the fresh MSI lifecycle suite. Download the unsigned artifacts using the version and tested commit in the artifact name. On failure, fetch the corresponding diagnostic artifact for CTest, MSBuild, WiX, and MSI logs.
 
-This builds the host and self-contained UI without running tests, then creates
-`dev-test/LightHostModern-build-0001`, `0002`, `0003`, and so on. Each folder contains
-only the extracted portable and its required runtime files, ready to run through
-`LightHostModern.exe`. No ZIP or installer is created for manual development checks.
-Existing builds are never overwritten. The ignored `dev-test/.build-number` counter
-keeps numbering even when older build folders are removed; preserve it during cleanup.
-`-SkipBuild` packages the current native/UI outputs after checking their versions and
-the UI source fingerprint. It does not prove that native sources were rebuilt.
+## GitHub Actions and releases
 
-Keep SDK source caches in `out/deps`, build tools in `out/tools` and `tools/wix`,
-WiX extensions in `.wix`, and NuGet packages in `out/nuget`. The build helpers reuse
-these when available; a fresh checkout can restore pinned dependencies normally.
-Do not keep dependencies inside old build directories. Source, test scripts,
-documentation, assets and compatibility shims remain part of development.
+The [signed release workflow](../.github/workflows/release.yml) accepts only stable tags that equal `v` plus `VERSION` and resolve to a commit on the default branch. It builds and tests that commit once, passes the stage plus its inventory and SHA-256 digest to a protected signing job, signs the exact first-party PE inventory, and packages the signed stage. It signs the final MSI before generating the checksums. A separate job downloads, validates, and smoke-tests the signed candidate. The publishing job uses its exact asset hashes to verify a draft download before publishing.
 
-## Create release artifacts
+### Repository and provider setup
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Release.ps1"
-```
+- Enable a default-branch ruleset requiring pull-request review and the successful **Windows build and package / Windows x64 Release** check after a hosted cold build and package smoke pass. Establish a separate tag ruleset covering `v*` that restricts creation to release maintainers and prohibits updates and deletions. Enable immutable releases if supported.
+- Create the GitHub environments `release-signing` and `release-publishing` and restrict deployments to release tags matching `v*` with no branches selected. Require independent review when the repository supports it and a reviewer is available. Disable administrator bypass where available. Create environments before any protected rehearsal. The workflow's regex further narrows accepted tags. [Deployment protection rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+- Approve the publisher and new MSI identity before shipping. Set up an Azure Artifact Signing account and a publicly trusted certificate profile for the approved publisher. Scope the **Artifact Signing Certificate Profile Signer** role to that profile. In Microsoft Entra, configure a federated credential with issuer `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange`, and subject `repo:OWNER/REPO:environment:release-signing`. Keep the account and environment dedicated to these releases. [Azure Artifact Signing integrations](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations)
+- In `release-signing` set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` and `AZURE_SIGNER_SUBJECT`. The last value is the exact Windows `SignerCertificate.Subject` for the approved publisher identity. The provider rotates leaf certificates, so verification checks the trusted signature, the timestamp, and the approved subject. Configure the regional HTTPS signing endpoint from Azure. The action uses OIDC through Azure CLI and RFC 3161 SHA-256 timestamping.
+- Leave the repository variable `ENABLE_PUBLIC_RELEASE` unset through qualification. A manual **Signed release** dispatch on a protected tag leaves an unpublished draft regardless of the variable. After qualification, set the repository variable to `true` to enable publication on stable tag pushes. Use a new version tag for the first public build after a rehearsal.
 
-Release files:
+The first public release also requires a maintainer decision on update delivery. See [Application updates](#application-updates).
 
-```text
-releases\v2.0.0\LightHostModern-2.0.0-Setup.msi
-releases\v2.0.0\LightHostModern-v2.0.0-Portable.zip
-releases\v2.0.0\release-artifacts.json
-releases\v2.0.0\update-manifest.json
-releases\v2.0.0\update-manifest.sig
-releases\v2.0.0\SHA256SUMS.txt
-```
+### Qualification and recovery
 
-The MSI and versioned portable ZIP are the two application packages; no unversioned aliases are published. The manifest pair, `release-artifacts.json` and `SHA256SUMS.txt` are technical release files. GitHub provides the tag's source downloads automatically; no additional source ZIP or source-verification asset is part of this publication layout.
+1. On a clean machine with only the documented tools installed, run the direct commands above. Exercise the staged shell and host, then rebuild after changing only `VERSION` and compare the generated metadata. Confirm the fork PR build passes on a fresh hosted runner.
+2. In **Windows build and package**, dispatch the branch under review with the `lifecycle` input enabled to exercise silent MSI install, repair, and uninstall on a disposable hosted runner. For the two-version suite, collect the MSIs for two versions in this installer family. Run on a clean disposable Windows VM from an elevated shell.
 
-The signed manifest pair is generated only when manifest signing is configured. Without it, packages support manual installation. `-OutputDirectory` can select a staging directory under the workspace's `out` or `releases` tree. `portable-verification.json` and test reports remain local validation evidence.
+   ```powershell
+   ./Tests/DistributionLifecycle.ps1 -PreviousMsi 'C:\candidates\older.msi' -CurrentMsi 'C:\candidates\newer.msi' -OutputDirectory out/msi-lifecycle -DisposableComputerName $env:COMPUTERNAME
+   ```
 
-The MSI defaults to `%ProgramFiles%\LightHostModern` and supports an installer-selected destination. It uses a stable `UpgradeCode` and a major-upgrade relationship so newer MSI versions replace older ones. Its legacy per-user migration checks the registered location and backs up recognized payload files before removing them after installation commits; see the cleanup contract below.
+   This suite also checks upgrade, downgrade rejection, rollback, and user-data preservation. Rerun it after installer behavior or identity changes. Keep the log directory with the candidate SHA-256 hashes.
+3. Extract the portable to a fresh directory and exercise session and settings persistence. On an interactive Windows machine, run the isolated UI checks, verify host shutdown, and exercise audio routing and representative plugins with supported devices. Record machine and device details and the candidate hashes.
+4. On an authorized rehearsal tag, manually dispatch **Signed release**. Check the downloaded draft assets against the signed candidate and verify that the draft stays unpublished. Exercise recovery by rerunning only the publish job of the same run if a draft upload is interrupted. Rehearse a mismatched tag, altered candidate asset, and unavailable signing authorization in a test repository or throwaway rehearsal. Each must stop before public publication. Enable the public workflow after these checks and the maintainer approvals above.
 
-Release builds configure `LIGHTHOST_REALTIME_AUDIT=OFF`; allocation auditing is reserved for explicit validation builds. `-SkipBuild` reuses already-built outputs, which must match the source and version being released. `-SkipTests` skips CTest for explicitly requested local packaging; normal release builds run it.
-
-The portable ZIP contains a stable native `LightHostModern.exe` launcher and a complete self-contained payload under `versions/<version>-<inventory-hash>/`. Users extract it once and open the root launcher; no embedded PowerShell bootstrap or extraction on each launch is used. `Build Dev.ps1` and `Build Release.ps1` share `Portable Layout.ps1` for this layout.
-
-Release staging copies an explicit application payload, notices and runtime files. It does not copy `dev-test`, recording builds or existing profiles. Plugin binaries, test executables and fixture paths are rejected by the release payload check. The distributed application starts with its built-in empty Default profiles when launched against a new user profile; packaging does not reset an existing user's data.
-
-Reserve `releases/v<version>` for public release artifacts and their verification
-metadata. Packaging intermediates and the temporary ZIP verification extraction stay
-under `out/package-work` and are removed after a successful build, unless `-KeepStage`
-is requested. The release script does not publish anything to GitHub. Use `Build Dev.ps1`
-for routine layout/functionality checks; create a release folder when preparing that
-public version.
-
-Authenticode signing is optional and separate from update-manifest signing. Setting `LIGHTHOST_SIGNING_THUMBPRINT` selects a trusted Windows code-signing certificate; the build signs the configured application binaries and MSI with SHA-256 and a timestamp. Without it, the packages do not identify a verified application publisher to Windows.
-
-The update manifest uses the independent `LIGHTHOST_MANIFEST_SIGNING_THUMBPRINT`. The maintainer's RSA public key is embedded in `UpdateTrustKeys.h`; the release script resolves the certificate from the Windows store, checks that it matches this public key, signs the exact final package hashes, and verifies them using the rebuilt update helper. Private keys and backup passwords never belong in the repository or release assets.
-
-Publish `update-manifest.json` and `update-manifest.sig` together with the exact installer and ZIP whose hashes they contain, plus `release-artifacts.json` and `SHA256SUMS.txt`. Renaming, repacking or signing a package requires regenerating the matching metadata, signature and checksums. `release-artifacts.json` and local `portable-verification.json` do not replace the signed manifest. Initial migration from an older flat portable requires extracting the new distribution manually.
-
-Both distributions include `LICENSE`, `THIRD-PARTY-NOTICES.txt` and the `Licenses` directory. The portable exposes these at its root and includes a versioned copy in its verified payload. See [Licensing and corresponding source](licensing.md) for the original grant, component inventory and source-delivery workflow.
-
-See the [release notes](release-2.0.0-notes.md) for user-facing changes and migration information.
+Retry a failed publish job from the same Actions run while the signed artifact is still retained. The job checks the candidate marker and existing draft asset bytes, uploads missing assets, and downloads the complete draft before publishing. A draft with mixed, unexpected, or changed assets blocks the retry. Review such a draft in GitHub before removing it and use an existing verified candidate or a fresh release version. The workflow compares the raw remote tag object and its peeled commit again before upload and before publishing. Published tags and assets are preserved. Ship fixes under a new version.
 
 ## Building from GitHub source downloads
 
-Download **Source code (zip)** or **Source code (tar.gz)** from the
-[`v2.0.0` release](https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.0)
-and extract it into a writable folder. These are GitHub-generated snapshots of the
-tagged repository, including application/UI source, build scripts, notices and
-`Utilities/PatchJuce.cmake`. They do not contain the local `out/deps` cache, build
-products or Git history. See GitHub's [source archive documentation](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives).
-
-Install the [requirements](#requirements), including Git, both Windows SDKs and
-the Visual Studio C++/WinUI/NuGet components. Open PowerShell in the extracted
-repository root and run:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\Utilities\Build Windows.ps1" -Configuration Release -EnableVst2 ON -Vst2Provider XAYMAR
-```
-
-A fresh extraction needs network access. CMake fetches JUCE, VST3 and ASIO at
-the commit IDs recorded in [Licensing and corresponding source](licensing.md),
-including the VST3 SDK's submodules. Xaymar v0.4.0 is fetched as an archive and
-checked against its pinned SHA-256. The WinUI helper restores the exact NuGet
-versions in `packages.config`. A Git checkout of LightHostModern itself is not
-required; Git is used to obtain the dependencies.
-
-The CMake configuration applies the versioned `Utilities/PatchJuce.cmake` to its
-build-owned JUCE copy for both downloaded and cached sources. The tracked
-`ThirdParty/XaymarVST2JuceShim` supplies the VST2 adapter headers. There is no manual
-patch-copying step. Do not substitute an unpatched JUCE tree for the configured
-build copy. Existing `out/deps` caches are optional and take precedence when present;
-use a fresh extraction to avoid inheriting local dependency overrides.
-
-Use `Build Dev.ps1` for a runnable numbered portable, or install WiX and run
-`Build Release.ps1` to create the MSI and portable packages as described above.
-The application source and patch recipe must be committed in the release tag;
-GitHub's automatic downloads cannot include uncommitted edits. Record the resolved
-commit when comparing source to a binary. This workflow does not claim identical
-binary bytes across toolchains or build timestamps.
+Extract the archive into a fresh directory, then use the documented restore, configure, build, test, and stage steps. CMake obtains the same pinned source dependencies as a Git checkout. To record a local package's provenance, obtain the exact source commit from the archive's release tag and supply that hash as `-SourceSha`. [License and source distribution details](licensing.md)
 
 ## Application updates
 
-The native host can check for new releases and notify through Windows while the UI is closed. The WinUI shell separately retrieves release metadata for Settings. Internal downloads require a trusted signed update manifest as well as matching size, SHA-256, package identity, version and architecture. MSI updates use a helper that waits for durable session shutdown before starting Windows Installer. Portable updates stage a complete signed version and switch durable selection descriptors after shutdown; the stable launcher confirms startup or returns to a complete previous version. Old flat portables require manual migration to the launcher layout. The user can also choose a browser download. See [Update contract](update-contract.md).
+The fork release baseline uses manual updates. Download the fork's release packages and review their verification data before installing the MSI upgrade or replacing a portable. See [GitHub releases](https://github.com/omneex/Light-Host-Modern/releases). The [update protocol](update-contract.md) describes the separate signed update feed contract.
 
 ## Repository layout
 
-```text
-Source\                         JUCE host, audio engine, IPC, tray, plugins
-WinUI\LightHostModern.WinUI\          Native C++/WinRT WinUI 3 shell
-WinUI\LightHostModern.WinUI\Locales\ Runtime JSON translation catalogues
-Icon\                           Host and application icon assets
-ThirdParty\                     Compatibility shims and third-party notices
-Utilities\Build Windows.ps1     Host build helper
-Utilities\Build UI.ps1          WinUI build helper
-Utilities\Build Dev.ps1         Numbered, extracted development portable
-Utilities\Build Release.ps1     MSI and portable release builder
-dev-test\LightHostModern-build-0001\  Runnable manual-validation build
-releases\v2.0.0\                Release packages and verification metadata
-out\deps\                       Reusable SDK sources, separate from builds
-docs\                           User and internal architecture documentation
-```
-
-## Legacy installer cleanup
-
-MSI major upgrades run after InstallInitialize so rollback covers removal of the previous MSI. Cleanup of the old per-user EXE payload runs as the installing user only after commit. It verifies the HKCU product identity, the old executable version/product resource and non-reparse paths. A generated allowlist limits cleanup to known payload paths. Each file is copied and hash-verified under `%LOCALAPPDATA%/LightHostModern/Migrations` before removal. Unknown files and user settings are retained; directories are removed only when empty. Shortcut targets are checked, and startup registration is migrated only when it points to the exact old executable.
-
-The helper does not guess orphan directories or remove another user's installation. Failures are recorded in the migration backup's log. Actual EXE-to-MSI upgrades, cancellation, files in use and MSI repair/uninstall must be exercised in a disposable Windows machine; package inspection alone does not prove that lifecycle.
-
-The allowlist also includes `Uninstall-LightHostModern.ps1`, which the 1.2.x installer created after extracting its application ZIP. It is backed up and removed as an owned file, never executed.
+- `CMakePresets.json` and `CMakeLists.txt` define the native build, tests, and runtime install.
+- `WinUI/LightHostModern.WinUI.sln` and the WinUI project define the shell build and stage.
+- `Installer/` defines the WiX installer.
+- `Utilities/Distribution.ps1` inventories the stage, builds packages, and records hashes.
+- `Tests/DistributionInspection.ps1` and `Tests/DistributionLifecycle.ps1` qualify packages.

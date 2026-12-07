@@ -1,71 +1,260 @@
-name: Release
+﻿name: Signed release
+
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
   validate:
+    name: Validate protected release tag
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_PUBLIC_RELEASE == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      commit: ${{ steps.version.outputs.commit }}
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+      tag-sha: ${{ steps.tag.outputs.tag-sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: version
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Tag must be a stable vX.Y.Z version.' }
-          $version = $env:RELEASE_TAG.Substring(1)
-          $cmake = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(LightHostModern VERSION ([0-9]+\.[0-9]+\.[0-9]+)')
-          $package = [regex]::Match((Get-Content 'Utilities/Build Release.ps1' -Raw), '(?m)^\$appVersion = "([0-9]+\.[0-9]+\.[0-9]+)"')
-          if (!$cmake.Success -or !$package.Success -or $cmake.Groups[1].Value -cne $version -or $package.Groups[1].Value -cne $version) { throw 'Tag, CMake, and packaging versions must match.' }
-          git merge-base --is-ancestor HEAD "refs/remotes/origin/$env:DEFAULT_BRANCH"
-          if ($LASTEXITCODE -ne 0) { throw 'Tag commit must be on the default branch.' }
-          $commit = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve checked-out commit.' }
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "commit=$commit" >> $env:GITHUB_OUTPUT
-  build:
-    needs: validate
-    uses: ./.github/workflows/windows.yml
-    permissions:
-      contents: read
-  publish:
-    needs: [validate, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-release
-          path: release
-      - name: Publish verified release
+      - name: Validate source, version, and remote tag
+        id: tag
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          TESTED_COMMIT: ${{ needs.validate.outputs.commit }}
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $files = @("release/LightHostModern-$env:VERSION-Setup.msi", "release/LightHostModern-v$env:VERSION-Portable.zip", 'release/release-artifacts.json', 'release/SHA256SUMS.txt')
-          foreach ($file in $files) { if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing artifact: $file" } }
-          $commit = gh api "repos/$env:GH_REPO/commits/$env:RELEASE_TAG" --jq .sha
-          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:TESTED_COMMIT) { throw 'Remote tag no longer points to the tested commit.' }
-          gh release view $env:RELEASE_TAG --json isDraft 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'A release already exists; inspect it and follow the documented recovery procedure.' }
-          gh release create $env:RELEASE_TAG @files --verify-tag --generate-notes --title $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed. Inspect GitHub for an incomplete draft before retrying.' }
+          . ./.github/scripts/ReleaseAssets.ps1
+          if ($env:REF_TYPE -cne 'tag' -or $env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Select a stable vX.Y.Z tag.' }
+          if ($env:GITHUB_REF_PROTECTED -cne 'true') { throw 'The release tag must be covered by a repository ruleset.' }
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ("v$version" -cne $env:RELEASE_TAG) { throw 'The release tag must equal v followed by VERSION.' }
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to resolve the event checkout.' }
+          git merge-base --is-ancestor $commit "refs/remotes/origin/$env:DEFAULT_BRANCH"
+          if ($LASTEXITCODE -ne 0) { throw 'Tag commit must be on the default branch.' }
+          $branch = [Uri]::EscapeDataString($env:DEFAULT_BRANCH)
+          $protected = Invoke-ReleaseGitHub @('api', "repos/$env:GH_REPO/branches/$branch", '--jq', '.protected')
+          if ($protected -cne 'true') { throw 'The default branch must be protected.' }
+          $tag = Get-RemoteReleaseTag
+          if ($tag.Commit -cne $commit -or $env:EVENT_SHA -cnotin @($tag.TagSha, $tag.Commit)) { throw 'The event does not identify the current remote tag.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          "tag-sha=$($tag.TagSha)" >> $env:GITHUB_OUTPUT
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/windows.yml
+    with:
+      release: true
+      source: ${{ needs.validate.outputs.commit }}
+
+  sign:
+    name: Sign first-party files and final MSI
+    needs: [validate, build]
+    runs-on: windows-2022
+    timeout-minutes: 35
+    environment: release-signing
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      package-id: ${{ steps.upload.outputs.artifact-id }}
+      signer-subject: ${{ steps.stage.outputs.signer-subject }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.stage-id }}
+          path: out/handoff
+      - name: Verify uploaded stage and signing configuration
+        id: stage
+        shell: pwsh
+        env:
+          EXPECTED_INVENTORY: ${{ needs.build.outputs.inventory-hash }}
+          SOURCE_SHA: ${{ needs.validate.outputs.commit }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          SIGNER_SUBJECT: ${{ vars.AZURE_SIGNER_SUBJECT }}
+        run: |
+          foreach ($name in @('AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','SIGNING_ENDPOINT','SIGNING_ACCOUNT','SIGNING_PROFILE','SIGNER_SUBJECT')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Release signing requires environment variable $name." }
+          }
+          if ($env:SIGNING_ENDPOINT -cnotmatch '^https://[a-z0-9.-]+\.codesigning\.azure\.net/?$') { throw 'Use the regional Azure Artifact Signing HTTPS endpoint.' }
+          if ($env:SIGNER_SUBJECT -match '[\r\n]') { throw 'Configure the signer subject on one line.' }
+          $inventory = 'out/handoff/inventory/stage-inventory.json'
+          if ((Get-FileHash -LiteralPath $inventory).Hash -cne $env:EXPECTED_INVENTORY) { throw 'The stage inventory digest does not match the build job.' }
+          ./Utilities/Distribution.ps1 -Mode VerifyStage -Stage out/handoff/stage -OutputDirectory out/handoff/inventory -SourceSha $env:SOURCE_SHA
+          $files = @((Get-Content -LiteralPath $inventory -Raw | ConvertFrom-Json).files | Where-Object firstParty)
+          if (!$files.Count) { throw 'The inventory has no first-party binaries.' }
+          $paths = foreach ($file in $files) {
+            if ($file.path -notmatch '\.(exe|dll)$' -or $file.path -match '[,\r\n]') { throw "Invalid first-party PE path: $($file.path)" }
+            (Resolve-Path -LiteralPath (Join-Path 'out/handoff/stage' $file.path)).Path
+          }
+          "files=$($paths -join ',')" >> $env:GITHUB_OUTPUT
+          "signer-subject=$env:SIGNER_SUBJECT" >> $env:GITHUB_OUTPUT
+      - name: Provision Windows tools
+        shell: powershell
+        run: ./.github/scripts/Initialize-Windows.ps1
+      - name: Authenticate to Azure using environment OIDC
+        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign inventoried first-party PEs with RFC 3161 timestamps
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ steps.stage.outputs.files }}
+          exclude-environment-credential: true
+          cache-dependencies: false
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          file-digest: SHA256
+      - name: Verify signed stage and build MSI and portable ZIP
+        id: package
+        shell: powershell
+        env:
+          SOURCE_SHA: ${{ needs.validate.outputs.commit }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SIGNER_SUBJECT: ${{ steps.stage.outputs.signer-subject }}
+        run: |
+          $inventory = Get-Content -LiteralPath 'out/handoff/inventory/stage-inventory.json' -Raw | ConvertFrom-Json
+          foreach ($file in $inventory.files) {
+            $path = Join-Path 'out/handoff/stage' $file.path
+            if ($file.firstParty) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $path
+              if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw "Invalid first-party signature: $path" }
+            } elseif ((Get-FileHash -LiteralPath $path).Hash -ine $file.sha256) {
+              throw "Non-signing input changed: $path"
+            }
+          }
+          ./Utilities/Distribution.ps1 -Mode Build -Stage out/handoff/stage -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+          $msi = (Resolve-Path -LiteralPath "out/packages/LightHostModern-$env:VERSION-Setup.msi").Path
+          "msi=$msi" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Sign final MSI with RFC 3161 timestamp
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ steps.package.outputs.msi }}
+          exclude-environment-credential: true
+          cache-dependencies: false
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          file-digest: SHA256
+      - name: Finalize signed candidate checksums
+        shell: powershell
+        env:
+          MSI: ${{ steps.package.outputs.msi }}
+          SIGNER_SUBJECT: ${{ steps.stage.outputs.signer-subject }}
+          SOURCE_SHA: ${{ needs.validate.outputs.commit }}
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath $env:MSI
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw 'Invalid final MSI signature.' }
+          ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/packages/
+          if-no-files-found: error
+
+  verify:
+    name: Verify signed packages and run packaged smoke tests
+    needs: [validate, sign]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    outputs:
+      hashes: ${{ steps.hashes.outputs.assets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.package-id }}
+          path: out/packages
+      - name: Inspect and launch artifacts from the signing job
+        shell: powershell
+        env:
+          SOURCE_SHA: ${{ needs.validate.outputs.commit }}
+          SIGNER_SUBJECT: ${{ needs.sign.outputs.signer-subject }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNER_SUBJECT)) { throw 'Expected signer subject is missing.' }
+          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -Smoke
+      - name: Bind verified asset hashes
+        id: hashes
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          . ./.github/scripts/ReleaseAssets.ps1
+          $metadata = Get-Content -LiteralPath out/packages/release-artifacts.json -Raw | ConvertFrom-Json
+          if ($metadata.runId -cne $env:GITHUB_RUN_ID) { throw 'Signed artifact metadata belongs to a different run.' }
+          $names = Get-ReleaseAssetNames $env:VERSION
+          $assets = Get-ReleaseAssetHashes 'out/packages' $names | ConvertTo-Json -Compress
+          "assets=$assets" >> $env:GITHUB_OUTPUT
+      - name: Upload package smoke diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-verification-diagnostics-${{ github.run_attempt }}
+          path: out/**/*.log
+          if-no-files-found: ignore
+
+  publish:
+    name: Verify remote draft and publish approved tag
+    needs: [validate, sign, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release-publishing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.package-id }}
+          path: out/packages
+      - name: Upload and re-download exact draft assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ needs.validate.outputs.commit }}
+          TAG_SHA: ${{ needs.validate.outputs.tag-sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          VERIFIED_HASHES: ${{ needs.verify.outputs.hashes }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'push' && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        run: ./.github/scripts/Publish-Release.ps1 -Directory out/packages
