@@ -376,6 +376,39 @@ if(BUILD_TESTING)
     target_include_directories(LightHostModernTestTool PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     target_link_libraries(LightHostModernTestTool PRIVATE LightHostModernTestFixturesLib)
 
+    add_library(LightHostModernIntegrationHarness STATIC
+        Tests/Harness/IntegrationHarness.h
+        Tests/Harness/NamedPipeIpcClient.h
+        Tests/Harness/NamedPipeIpcClient.cpp
+        Tests/Harness/ProcessInspect.h
+        Tests/Harness/ProcessInspect.cpp
+        Tests/Harness/IsolatedHostFixture.h
+        Tests/Harness/IsolatedHostFixture.cpp)
+    target_include_directories(LightHostModernIntegrationHarness
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source"
+            "${LIGHTHOST_ASIO_INCLUDE_DIR}"
+            ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    target_compile_definitions(LightHostModernIntegrationHarness PUBLIC NOMINMAX)
+    target_compile_options(LightHostModernIntegrationHarness PUBLIC /utf-8)
+    target_link_libraries(LightHostModernIntegrationHarness
+        PUBLIC
+            LightHostModernTestFixturesLib
+            LightHostModernCore
+            bcrypt
+            shell32)
+
+    add_executable(LightHostModernIntegrationHarnessTests Tests/IntegrationHarnessTests.cpp)
+    target_link_libraries(LightHostModernIntegrationHarnessTests
+        PRIVATE
+            LightHostModernIntegrationHarness
+            Catch2::Catch2)
+    catch_discover_tests(LightHostModernIntegrationHarnessTests
+        TEST_PREFIX "integration-harness::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
+
     add_executable(LightHostModernRealtimeTests Tests/RealtimeTests.cpp Source/RealtimeAllocationAudit.cpp)
     target_compile_definitions(LightHostModernRealtimeTests PRIVATE NOMINMAX)
     target_link_libraries(LightHostModernRealtimeTests PRIVATE LightHostModernCore Catch2::Catch2WithMain)
