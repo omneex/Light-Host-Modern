@@ -420,6 +420,7 @@
   "update.error.validation_timeout": "Package verification timed out. Try again.",
   "update.error.process_unavailable": "The host is no longer available. Reopen the interface before updating.",
   "update.error.process_mismatch": "The host changed during the update. Reopen the interface before trying again.",
+  "update.error.helper_identity_mismatch": "The update helper could not be verified. Reopen the interface from a complete installation before trying again.",
   "update.viewLog": "View update log",
   "update.result.completed": "The update was installed successfully.",
   "update.result.restart_required": "The update is installed. Restart Windows to complete it.",

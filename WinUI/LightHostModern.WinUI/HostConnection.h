@@ -15,7 +15,8 @@ public:
     std::shared_ptr<ipc::ClientState> meters = std::make_shared<ipc::ClientState>();
     std::wstring pipeName;
     std::string snapshotJson, session;
-    std::shared_ptr<ipc::Handle> hostProcess;
+    std::shared_ptr<const ipc::PipePeer> snapshotPeer;
+    std::shared_ptr<const ipc::Handle> hostProcess;
     uint64_t sequence = 0;
     bool snapshotNeeded = true, connected = false, closed = false;
 
@@ -27,10 +28,11 @@ public:
         // event long-polls. Old readings are never queued behind operations.
         co_return co_await ipc::requestAsync(meters, pipeName + L"-meters", "meter-levels", 150);
     }
-    winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(std::string command, DWORD timeoutMs = 120000)
+    winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> requestAsync(std::string command, DWORD timeoutMs = 120000,
+        std::shared_ptr<const ipc::PipePeer> expectedPeer = {})
     {
         auto lifetime = shared_from_this();
-        co_return co_await ipc::requestAsync(commands, pipeName, std::move(command), timeoutMs);
+        co_return co_await ipc::requestAsync(commands, pipeName, std::move(command), timeoutMs, std::move(expectedPeer));
     }
     winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> snapshotAsync(uint64_t deadline = 0)
     {
@@ -46,8 +48,9 @@ public:
         {
             const auto manifestNow = GetTickCount64();
             if (deadline && manifestNow >= deadline) co_return L"";
-            auto wire = winrt::to_string(co_await requestAsync("snapshot-manifest", deadline
-                ? static_cast<DWORD>((std::min)(deadline - manifestNow, static_cast<uint64_t>(120000))) : 120000));
+            std::shared_ptr<const ipc::PipePeer> peer;
+            auto wire = winrt::to_string(co_await ipc::requestAsync(commands, pipeName, "snapshot-manifest", deadline
+                ? static_cast<DWORD>((std::min)(deadline - manifestNow, static_cast<uint64_t>(120000))) : 120000, {}, &peer));
             auto manifest = parseObject(wire);
             if (wire.empty() || extractString(wire, "status") == "error")
             { connected = false; snapshotNeeded = true; co_return winrt::to_hstring(wire); }
@@ -110,14 +113,10 @@ public:
                 co_return winrt::to_hstring(transportError("snapshot_capacity", "The complete snapshot exceeds the client capacity"));
             if (deadline && GetTickCount64() >= deadline) co_return L"";
             const auto currentSession = winrt::to_string(hostSession);
-            if (session != currentSession || !hostProcess)
-            {
-                hostProcess.reset();
-                const auto pid = manifest.GetNamedNumber(L"hostPid", 0);
-                if (pid > 0 && pid <= UINT32_MAX && std::floor(pid) == pid)
-                    hostProcess = openVerifiedHostProcess(static_cast<DWORD>(pid),
-                        winrt::to_string(manifest.GetNamedString(L"hostCreated", L"")));
-            }
+            if (peer && !matchesReportedPeer(*peer, extractNumber(wire, "hostPid"),
+                extractString(wire, "hostCreated"))) peer.reset();
+            snapshotPeer = peer;
+            hostProcess = peer ? std::shared_ptr<const ipc::Handle>(peer, &peer->process) : nullptr;
             snapshotJson = std::move(complete);
             session = currentSession; sequence = static_cast<uint64_t>(cursor);
             snapshotNeeded = false; connected = true;

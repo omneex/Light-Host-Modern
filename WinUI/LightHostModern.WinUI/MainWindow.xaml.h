@@ -344,7 +344,7 @@ namespace winrt::LightHostModernWinUI::implementation
         winrt::fire_and_forget refreshTelemetry();
         winrt::Windows::Foundation::IAsyncAction refreshSnapshot(bool fromCache = false, uint64_t deadline = 0);
         winrt::Windows::Foundation::IAsyncOperation<bool> sendCommand(std::string command, bool chainPrepared = false,
-            std::string* commandResponse = nullptr);
+            std::string* commandResponse = nullptr, std::shared_ptr<const lightHostModern::ipc::PipePeer> expectedPeer = {});
         int taggedIndexOrSelected(winrt::Windows::Foundation::IInspectable const& sender, int selectedIndex) const;
         int selectedRunningPluginIndex();
         void updateRunningPluginActions();
