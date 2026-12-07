@@ -46,7 +46,7 @@ When enabled, closing the WinUI window leaves the host, audio device, plugin ins
 
 With **New release notifications on Windows** enabled, the host also checks for updates at startup and every six hours without opening the interface. Network failures retry after five minutes. The same release is announced at most once per host session; restarting the app permits another notification. Turning the setting off cancels an outstanding check, and turning it on starts a new one. Windows decides whether to show the banner according to its notification settings.
 
-When disabled, the close flow requests host shutdown, which saves plugin state and flushes pending settings before exiting.
+When disabled, the close flow requests host shutdown, which saves plugin state and flushes pending settings before exiting. A rejected quit leaves the window open and shows the reason. A delayed quit keeps the original request pending and closes the window once shutdown is confirmed.
 
 Windows taskbar **End task** is treated as ending the whole app, regardless of Close to tray. The host detects an abrupt UI exit and shuts down; this also applies to UI crashes. If plugin code blocks cleanup, a ten-second fallback terminates the host. Normal window closing acknowledges a separate per-launch event and continues to honor Close to tray.
 

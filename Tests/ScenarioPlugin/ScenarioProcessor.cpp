@@ -42,6 +42,18 @@ public:
     juce::AudioProcessorEditor* createEditor() override { return new juce::GenericAudioProcessorEditor(*this); }
     void getStateInformation(juce::MemoryBlock& destination) override
     {
+        const auto testGate = juce::SystemStats::getEnvironmentVariable("LIGHTHOST_SCENARIO_CAPTURE_GATE", {});
+        if (juce::File::isAbsolutePath(testGate))
+        {
+            const juce::File gate(testGate);
+            if (gate.existsAsFile())
+            {
+                gate.getSiblingFile(gate.getFileName() + ".entered").create();
+                const auto deadline = juce::Time::getMillisecondCounterHiRes() + 10000;
+                while (gate.existsAsFile() && juce::Time::getMillisecondCounterHiRes() < deadline)
+                    juce::Thread::sleep(20);
+            }
+        }
         std::array<std::uint32_t, 3> state{0x4c485354, 1, 0};
         const auto value = gain->get();
         std::memcpy(&state[2], &value, sizeof(value));

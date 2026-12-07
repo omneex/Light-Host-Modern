@@ -46,6 +46,13 @@ private:
 };
 inline std::atomic<uint64_t> workerCpuTicks{0};
 #if defined(_WIN32)
+inline uint64_t processCreationTime(HANDLE process) noexcept
+{
+    FILETIME created{}, ended{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &ended, &kernel, &user)) return 0;
+    return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
 inline std::optional<uint64_t> processCpuTicks(HANDLE process = GetCurrentProcess())
 {
     FILETIME created{}, ended{}, kernel{}, user{};

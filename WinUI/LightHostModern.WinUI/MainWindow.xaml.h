@@ -338,7 +338,7 @@ namespace winrt::LightHostModernWinUI::implementation
         void updateMeters(const std::string& json);
         void showNotification(std::wstring const& message, bool important = true);
         void showSection(std::wstring const& section);
-        bool pendingNormalClose=false, normalCloseReady=false;
+        bool pendingNormalClose = false, quitRequestPending = false, normalCloseReady = false;
         winrt::fire_and_forget prepareNormalClose();
         winrt::Windows::Foundation::IAsyncAction finishNormalCloseAsync();
         winrt::fire_and_forget refreshTelemetry();

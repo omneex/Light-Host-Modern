@@ -230,7 +230,7 @@
         </InfoBar>
         </Border>
         <Border x:Name="NotificationToast" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,24,24" MinWidth="280" MaxWidth="420" Padding="16" CornerRadius="{ThemeResource OverlayCornerRadius}" BorderThickness="1" BorderBrush="{ThemeResource AppFlyoutStrokeBrush}" Background="{ThemeResource AppFlyoutBrush}" BackgroundSizing="InnerBorderEdge" Visibility="Collapsed">
-            <TextBlock x:Name="NotificationText" Text="" TextWrapping="Wrap" Style="{StaticResource BodyStrongTextBlockStyle}" />
+            <TextBlock x:Name="NotificationText" AutomationProperties.AutomationId="NotificationText" Text="" TextWrapping="Wrap" Style="{StaticResource BodyStrongTextBlockStyle}" />
         </Border>
     </Grid>
 </Window>
