@@ -8,11 +8,13 @@
 #include "StateEvents.h"
 #include "StateSnapshots.h"
 #include <atomic>
+#include <array>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <deque>
 
-class HostIpcServer : private Timer
+class HostIpcServer : private Timer, private AsyncUpdater
 {
 public:
 	explicit HostIpcServer(AudioEngine& engineToExpose);
@@ -25,13 +27,19 @@ public:
 
 private:
 	void run(bool metersOnly = false);
+    void stopWorkers();
 	void runEvents();
 	String eventRequest(const String& request);
 	void timerCallback() override;
 	var revisionsJson(const lightHostModern::ipc::StateRevisions&) const;
-	String acceptRequest(const String& json);
+	String acceptRequest(const String& json, String* terminalOperation = nullptr);
+    void handleAsyncUpdate() override { drainMutations(); }
     void drainMutations();
+    void scheduleQuit(const String& operationId);
+    std::mutex admissionMutex;
+    std::timed_mutex readDispatchMutex;
     std::deque<String> pendingMutations;
+    bool drainingMutations = false;
     lightHostModern::IsolatedCaptureBarrier captureBarrier;
     std::map<std::string, std::function<void(const var&)>> localCompletions;
 	String operationResponse(const lightHostModern::ipc::Request&, const lightHostModern::ipc::OperationRegistry::Record&);
@@ -70,11 +78,14 @@ private:
 	std::map<std::string, std::string> chainEntities, databaseEntities;
 	std::vector<std::string> completedOperationIds;
 	std::atomic<bool> stopping { false };
-	std::atomic<bool> responseInFlight { false }, quitRequested { false };
+    String quitOperation;
+    uint64_t quitDeadline = 0;
+	std::atomic<bool> quitRequested { false }, quitAcknowledged { false };
 	std::shared_ptr<lightHostModern::ipc::LifetimeGate<HostIpcServer>> lifetime;
 	struct Transport;
 	std::unique_ptr<Transport> transport;
-	std::thread worker;
+    static constexpr int commandWorkerCount = 4;
+	std::array<std::thread, commandWorkerCount> workers;
 	std::thread eventWorker;
 	std::thread meterWorker;
 };
