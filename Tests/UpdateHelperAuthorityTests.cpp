@@ -1,18 +1,92 @@
 #include "UpdateHelperAuthority.h"
 #include "UpdateService.h"
-#include "ScenarioRunner.h"
+#include "Harness/WinRtTestInit.h"
+#include <catch2/catch_session.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <atomic>
 #include <fstream>
+#include <string>
+
+LIGHTHOST_REGISTER_WINRT_LISTENER();
 
 using namespace lightHostModern::update;
 namespace fs = std::filesystem;
 
 namespace
 {
+struct AuthorityCliPaths
+{
+    std::string host;
+    std::string helper;
+    std::string winui;
+    std::string scanner;
+    std::string launcher;
+};
+
+AuthorityCliPaths cliPaths;
+
+struct AuthorityExecutables
+{
+    fs::path host;
+    fs::path helper;
+    fs::path winui;
+    fs::path scanner;
+    fs::path launcher;
+};
+
+fs::path resolveExecutablePath(const std::string& cliValue, const wchar_t* envName)
+{
+    if (!cliValue.empty())
+        return fs::path(winrt::to_hstring(cliValue).c_str());
+
+    wchar_t value[32768]{};
+    const auto length = GetEnvironmentVariableW(envName, value, 32768);
+    if (length > 0 && length < 32768)
+        return fs::path(value);
+    return {};
+}
+
+AuthorityExecutables requireExecutables()
+{
+    AuthorityExecutables result{
+        resolveExecutablePath(cliPaths.host, L"LIGHTHOST_HOST_EXE"),
+        resolveExecutablePath(cliPaths.helper, L"LIGHTHOST_UPDATE_HELPER_EXE"),
+        resolveExecutablePath(cliPaths.winui, L"LIGHTHOST_WINUI_EXE"),
+        resolveExecutablePath(cliPaths.scanner, L"LIGHTHOST_SCANNER_EXE"),
+        resolveExecutablePath(cliPaths.launcher, L"LIGHTHOST_LAUNCHER_EXE")
+    };
+    REQUIRE(!result.host.empty());
+    REQUIRE(!result.helper.empty());
+    REQUIRE(!result.winui.empty());
+    REQUIRE(!result.scanner.empty());
+    REQUIRE(!result.launcher.empty());
+    REQUIRE(fs::exists(result.host));
+    REQUIRE(fs::exists(result.helper));
+    REQUIRE(fs::exists(result.winui));
+    REQUIRE(fs::exists(result.scanner));
+    REQUIRE(fs::exists(result.launcher));
+    return result;
+}
+
+fs::path uniqueAuthorityDirectory()
+{
+    static std::atomic<unsigned> sequence{0};
+    return fs::temp_directory_path()
+        / (L"update-helper-authority-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++sequence));
+}
+
 struct FixtureDirectory
 {
-    fs::path path = fs::current_path() / (L"update-helper-authority-" + std::to_wstring(GetCurrentProcessId()));
-    FixtureDirectory() { scenarios::require(fs::create_directory(path), "Could not create test directory"); }
-    ~FixtureDirectory() { std::error_code error; fs::remove_all(path, error); }
+    fs::path path = uniqueAuthorityDirectory();
+    FixtureDirectory()
+    {
+        REQUIRE(fs::create_directories(path));
+    }
+    ~FixtureDirectory()
+    {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
 };
 
 struct FixtureHost
@@ -40,20 +114,35 @@ struct FixtureHost
     }
 };
 
-template<class Work> void expect(const char* code, Work&& work)
+template<class Work>
+void expectError(const char* code, Work&& work)
 {
-    try { work(); }
-    catch (const Error& error) { scenarios::require(error.code == code, error.what()); return; }
-    catch (const winrt::hresult_error& error) { scenarios::require(winrt::to_string(error.message()) == code, winrt::to_string(error.message()).c_str()); return; }
-    throw std::runtime_error(std::string("Expected error: ") + code);
+    try
+    {
+        work();
+    }
+    catch (const Error& error)
+    {
+        INFO(error.what());
+        REQUIRE(error.code == code);
+        return;
+    }
+    catch (const winrt::hresult_error& error)
+    {
+        const auto message = winrt::to_string(error.message());
+        INFO(message);
+        REQUIRE(message == code);
+        return;
+    }
+    FAIL("Expected error: " << code);
 }
 
-void write(const fs::path& path, const std::string& bytes)
+void writeTextFile(const fs::path& path, const std::string& bytes)
 {
     std::ofstream out(path, std::ios::binary);
     out << bytes;
     out.close();
-    scenarios::require(bool(out), "Could not write fixture file");
+    REQUIRE(bool(out));
 }
 
 struct TestSigningKey
@@ -88,8 +177,10 @@ struct TestSigningKey
 
     ~TestSigningKey()
     {
-        if (key) BCryptDestroyKey(key);
-        if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+        if (key)
+            BCryptDestroyKey(key);
+        if (algorithm)
+            BCryptCloseAlgorithmProvider(algorithm, 0);
     }
 
     std::string sign(const std::string& body) const
@@ -119,15 +210,16 @@ struct SignedReleaseFixture
     std::string zipName = "LightHostModern-v2.0.1-Portable.zip";
 };
 
-SignedReleaseFixture writeSignedReleaseFixture(const fs::path& directory, const TestSigningKey& signingKey,
-    Distribution localDistribution = Distribution::portable)
+SignedReleaseFixture writeSignedReleaseFixture(const fs::path& directory,
+                                                 const TestSigningKey& signingKey,
+                                                 Distribution localDistribution = Distribution::portable)
 {
     fs::create_directories(directory);
     SignedReleaseFixture fixture;
     const auto msiPath = directory / winrt::to_hstring(fixture.msiName).c_str();
     const auto zipPath = directory / winrt::to_hstring(fixture.zipName).c_str();
-    write(msiPath, "msi-fixture-bytes");
-    write(zipPath, "zip-fixture-bytes");
+    writeTextFile(msiPath, "msi-fixture-bytes");
+    writeTextFile(zipPath, "zip-fixture-bytes");
     const auto msiDigest = "sha256:" + winrt::to_string(fileDigest(msiPath));
     const auto zipDigest = "sha256:" + winrt::to_string(fileDigest(zipPath));
     const auto msiSize = fs::file_size(msiPath);
@@ -144,13 +236,18 @@ SignedReleaseFixture writeSignedReleaseFixture(const fs::path& directory, const 
             "{\"name\":\"" + fixture.msiName + "\",\"size\":" + std::to_string(msiSize) + ",\"digest\":\"" + msiDigest + "\"},"
             "{\"name\":\"" + fixture.zipName + "\",\"size\":" + std::to_string(zipSize) + ",\"digest\":\"" + zipDigest + "\"}"
         "]}";
-    write(directory / L"update-manifest.json", manifest);
-    write(directory / L"update-manifest.sig", signingKey.sign(manifest));
+    writeTextFile(directory / L"update-manifest.json", manifest);
+    writeTextFile(directory / L"update-manifest.sig", signingKey.sign(manifest));
 
     fixture.metadataFile = directory / L"update-fixture.json";
     const auto escapedPath = [&](const fs::path& p) {
         std::string result;
-        for (const char c : p.string()) { if (c == '\\' || c == '"') result.push_back('\\'); result.push_back(c); }
+        for (const char c : p.string())
+        {
+            if (c == '\\' || c == '"')
+                result.push_back('\\');
+            result.push_back(c);
+        }
         return result;
     };
     const auto& localPackagePath = localDistribution == Distribution::installed ? msiPath : zipPath;
@@ -166,53 +263,56 @@ SignedReleaseFixture writeSignedReleaseFixture(const fs::path& directory, const 
             "{\"name\":\"" + fixture.zipName + "\",\"size\":" + std::to_string(zipSize) + ",\"digest\":\"" + zipDigest + "\","
             "\"browser_download_url\":\"https://github.com/heide-oficial/Light-Host-Modern/releases/download/v2.0.1/" + fixture.zipName + "\"}"
         "]}";
-    write(fixture.metadataFile, metadata);
+    writeTextFile(fixture.metadataFile, metadata);
     return fixture;
 }
 
 bool hasAnyHelperResult(const fs::path& updatesRoot)
 {
     std::error_code ec;
-    if (!fs::exists(updatesRoot, ec)) return false;
+    if (!fs::exists(updatesRoot, ec))
+        return false;
     for (const auto& entry : fs::recursive_directory_iterator(updatesRoot, ec))
-        if (entry.path().filename() == L"update-result.json") return true;
+        if (entry.path().filename() == L"update-result.json")
+            return true;
     return false;
 }
 
 void assertPublicOnlyAndRefusedDownload(const std::shared_ptr<lightHostModern::ui::UpdateService>& service,
-    const fs::path& updatesRoot, const char* context)
+                                        const fs::path& updatesRoot,
+                                        const char* context)
 {
-    scenarios::require(service->latest.available, (std::string(context) + ": expected public release to be available").c_str());
-    scenarios::require(service->latest.version == L"v2.0.1", (std::string(context) + ": unexpected release version").c_str());
-    scenarios::require(service->latest.releaseUrl == L"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.1",
-        (std::string(context) + ": unexpected release URL").c_str());
-    scenarios::require(service->latest.artifactUrl.empty(), (std::string(context) + ": expected in-app artifact URL to stay cleared").c_str());
-    scenarios::require(!service->updatePeer(), (std::string(context) + ": expected update peer to stay null").c_str());
-    expect("process_mismatch", [&] { service->downloadAsync([](auto) {}).get(); });
-    scenarios::require(service->lastError == "process_mismatch", (std::string(context) + ": unexpected download error code").c_str());
-    scenarios::require(!hasAnyHelperResult(updatesRoot), (std::string(context) + ": refused download wrote a helper result").c_str());
+    INFO(context);
+    REQUIRE(service->latest.available);
+    REQUIRE(service->latest.version == L"v2.0.1");
+    REQUIRE(service->latest.releaseUrl == L"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.1");
+    REQUIRE(service->latest.artifactUrl.empty());
+    REQUIRE(!service->updatePeer());
+    expectError("process_mismatch", [&] { service->downloadAsync([](auto) {}).get(); });
+    REQUIRE(service->lastError == "process_mismatch");
+    REQUIRE(!hasAnyHelperResult(updatesRoot));
 }
 
-void testLayout(Distribution distribution, wchar_t** executables)
+void testLayout(Distribution distribution, const AuthorityExecutables& executables)
 {
     FixtureDirectory root;
     const auto staging = root.path / L"payload";
     const auto shellRelative = fs::path(L"WinUI/x64/Release/LightHostModern.WinUI/LightHostModernWinUI.exe");
     fs::create_directories((staging / shellRelative).parent_path());
-    fs::copy_file(executables[0], staging / L"LightHostModern.exe");
-    fs::copy_file(executables[1], staging / L"LightHostModernUpdateHelper.exe");
-    fs::copy_file(executables[2], staging / shellRelative);
+    fs::copy_file(executables.host, staging / L"LightHostModern.exe");
+    fs::copy_file(executables.helper, staging / L"LightHostModernUpdateHelper.exe");
+    fs::copy_file(executables.winui, staging / shellRelative);
 
     auto payload = staging;
     std::string inventory;
     std::string initialLayout;
     if (distribution == Distribution::portable)
     {
-        fs::copy_file(executables[3], staging / L"LightHostModernScanner.exe");
-        fs::copy_file(executables[4], root.path / L"LightHostModern.exe");
+        fs::copy_file(executables.scanner, staging / L"LightHostModernScanner.exe");
+        fs::copy_file(executables.launcher, root.path / L"LightHostModern.exe");
         const std::string release = R"({"name":"LightHostModern","version":"2.0.0","platform":"x64"})";
-        write(staging / L"release-info.json", release);
-        write(root.path / L"release-info.json", release);
+        writeTextFile(staging / L"release-info.json", release);
+        writeTextFile(root.path / L"release-info.json", release);
         inventory = R"({"formatVersion":1,"version":"2.0.0","platform":"x64","files":[)";
         const auto entry = [&](const fs::path& relative) {
             return "{\"path\":\"" + relative.generic_string() + "\",\"size\":" + std::to_string(fs::file_size(staging / relative))
@@ -221,7 +321,7 @@ void testLayout(Distribution distribution, wchar_t** executables)
         inventory += entry(L"LightHostModern.exe") + ',' + entry(L"LightHostModernScanner.exe") + ','
             + entry(L"LightHostModernUpdateHelper.exe") + ',' + entry(shellRelative) + ',' + entry(L"release-info.json") + "]}";
         const auto inventoryPath = staging / L"payload-manifest.json";
-        write(inventoryPath, inventory);
+        writeTextFile(inventoryPath, inventory);
         const auto hash = winrt::to_string(fileDigest(inventoryPath));
         const auto id = "2.0.0-" + hash.substr(0, 24);
         fs::create_directory(root.path / L"versions");
@@ -229,30 +329,31 @@ void testLayout(Distribution distribution, wchar_t** executables)
         fs::rename(staging, payload);
         initialLayout = "{\"formatVersion\":1,\"launcherVersion\":1,\"initial\":{\"id\":\""
             + id + "\",\"inventoryHash\":\"" + hash + "\"}}";
-        write(root.path / L"portable-layout.json", initialLayout);
+        writeTextFile(root.path / L"portable-layout.json", initialLayout);
     }
 
     auto paths = resolveUpdatePaths(payload / shellRelative, false);
-    scenarios::require(paths.host == payload / L"LightHostModern.exe" && paths.portableRoot.empty() == (distribution == Distribution::installed),
-        "Unexpected fixture layout");
+    REQUIRE(paths.host == payload / L"LightHostModern.exe");
+    REQUIRE(paths.portableRoot.empty() == (distribution == Distribution::installed));
     // The flat fixture exercises the installed verifier without registering a test MSI.
-    if (distribution == Distribution::installed) paths.distribution = Distribution::installed;
-    scenarios::require(paths.distribution == distribution, "Unexpected fixture distribution");
+    if (distribution == Distribution::installed)
+        paths.distribution = Distribution::installed;
+    REQUIRE(paths.distribution == distribution);
     const auto digest = trustedHelperDigest(paths);
     if (distribution == Distribution::portable)
     {
         const auto inventoryPath = payload / L"payload-manifest.json";
         const auto layoutPath = root.path / L"portable-layout.json";
         const auto originalHash = winrt::to_string(fileDigest(inventoryPath));
-        write(inventoryPath, R"({"formatVersion":1,"platform":"x64","files":[]})");
-        expect("helper_identity_mismatch", [&] { (void) trustedHelperDigest(paths); });
+        writeTextFile(inventoryPath, R"({"formatVersion":1,"platform":"x64","files":[]})");
+        expectError("helper_identity_mismatch", [&] { (void)trustedHelperDigest(paths); });
         auto incompleteInventoryLayout = initialLayout;
         incompleteInventoryLayout.replace(incompleteInventoryLayout.find(originalHash), originalHash.size(),
             winrt::to_string(fileDigest(inventoryPath)));
-        write(layoutPath, incompleteInventoryLayout);
-        expect("helper_identity_mismatch", [&] { (void) trustedHelperDigest(paths); });
-        write(inventoryPath, inventory);
-        write(layoutPath, initialLayout);
+        writeTextFile(layoutPath, incompleteInventoryLayout);
+        expectError("helper_identity_mismatch", [&] { (void)trustedHelperDigest(paths); });
+        writeTextFile(inventoryPath, inventory);
+        writeTextFile(layoutPath, initialLayout);
     }
 
     const auto profiles = root.path / L"profiles";
@@ -266,48 +367,56 @@ void testLayout(Distribution distribution, wchar_t** executables)
     auto client = std::make_shared<lightHostModern::ipc::ClientState>();
     std::shared_ptr<const lightHostModern::ipc::PipePeer> peer;
     const auto snapshot = winrt::to_string(lightHostModern::ipc::requestAsync(client, pipe, "snapshot-manifest", 5000, {}, &peer).get());
-    scenarios::require(peer && peer->pid == GetProcessId(running.process.value)
-        && lightHostModern::ipc::matchesReportedPeer(*peer, lightHostModern::ipc::extractNumber(snapshot, "hostPid"),
-            lightHostModern::ipc::extractString(snapshot, "hostCreated")), "Genuine host snapshot did not match its pipe peer");
+    REQUIRE(peer != nullptr);
+    REQUIRE(peer->pid == GetProcessId(running.process.value));
+    REQUIRE(lightHostModern::ipc::matchesReportedPeer(*peer,
+        lightHostModern::ipc::extractNumber(snapshot, "hostPid"),
+        lightHostModern::ipc::extractString(snapshot, "hostCreated")));
     const auto creation = peer->created;
+
     for (const bool copyToCache : {false, true})
     {
         const auto operation = root.path / (copyToCache ? L"cached" : L"direct");
         fs::create_directory(operation);
         const auto result = operation / L"update-result.json";
-        const std::vector<std::wstring> arguments{L"--mode", L"validate-signed", L"--operation", operation.wstring(),
+        const std::vector<std::wstring> arguments{
+            L"--mode", L"validate-signed", L"--operation", operation.wstring(),
             L"--package", (operation / L"missing-package").wstring(), L"--distribution",
-            distribution == Distribution::installed ? L"installed" : L"portable", L"--version", L"v2.0.0", L"--size", L"1"};
+            distribution == Distribution::installed ? L"installed" : L"portable", L"--version", L"v2.0.0", L"--size", L"1"
+        };
         const auto launch = [&](uint64_t created) {
             return launchVerifiedUpdateHelper(paths, peer->process.get(), created, digest, operation, copyToCache, arguments);
         };
         const auto assertNotStarted = [&] {
-            scenarios::require(!fs::exists(result) && !fs::exists(operation / paths.helper.filename()),
-                "Rejected launch produced a helper result or cached executable");
+            REQUIRE(!fs::exists(result));
+            REQUIRE(!fs::exists(operation / paths.helper.filename()));
         };
-        expect("process_mismatch", [&] { (void) launch(creation + 1); });
+        expectError("process_mismatch", [&] { (void)launch(creation + 1); });
         assertNotStarted();
-        expect("process_mismatch", [&] {
-            (void) launchVerifiedUpdateHelper(paths, GetCurrentProcess(), processCreation(GetCurrentProcess()),
+        expectError("process_mismatch", [&] {
+            (void)launchVerifiedUpdateHelper(paths, GetCurrentProcess(), processCreation(GetCurrentProcess()),
                 digest, operation, copyToCache, arguments);
         });
         assertNotStarted();
 
         // Change the pinned source bytes after the production digest check.
         const auto size = fs::file_size(paths.helper);
-        { std::ofstream changed(paths.helper, std::ios::binary | std::ios::app); changed.put('\0'); }
-        expect("helper_identity_mismatch", [&] { (void) launch(creation); });
+        {
+            std::ofstream changed(paths.helper, std::ios::binary | std::ios::app);
+            changed.put('\0');
+        }
+        expectError("helper_identity_mismatch", [&] { (void)launch(creation); });
         assertNotStarted();
         fs::resize_file(paths.helper, size);
 
         const auto process = launch(creation);
-        scenarios::require(WaitForSingleObject(process.value, 15000) == WAIT_OBJECT_0, "Genuine helper did not finish");
+        REQUIRE(WaitForSingleObject(process.value, 15000) == WAIT_OBJECT_0);
         const auto response = lightHostModern::ipc::parseObject(readSmallFile(result));
-        scenarios::require(response.GetNamedString(L"state", L"") == L"package_unavailable", "Genuine helper did not reject the missing package");
+        REQUIRE(response.GetNamedString(L"state", L"") == L"package_unavailable");
     }
 }
 
-void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
+void testSourceAndLooseReleaseDiscovery(const AuthorityExecutables& executables)
 {
     FixtureDirectory root;
     TestSigningKey signingKey;
@@ -322,10 +431,10 @@ void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
         const auto hostDir = srcRoot / L"out/build/windows-vs2022/LightHostModern_artefacts/Release";
         fs::create_directories(shell.parent_path());
         fs::create_directories(hostDir);
-        write(srcRoot / L"CMakeLists.txt", "cmake_minimum_required(VERSION 3.22)\n");
-        fs::copy_file(executables[0], hostDir / L"LightHostModern.exe");
-        fs::copy_file(executables[1], hostDir / L"LightHostModernUpdateHelper.exe");
-        fs::copy_file(executables[2], shell);
+        writeTextFile(srcRoot / L"CMakeLists.txt", "cmake_minimum_required(VERSION 3.22)\n");
+        fs::copy_file(executables.host, hostDir / L"LightHostModern.exe");
+        fs::copy_file(executables.helper, hostDir / L"LightHostModernUpdateHelper.exe");
+        fs::copy_file(executables.winui, shell);
 
         const auto profiles = root.path / L"source-profiles";
         FixtureHost running(hostDir / L"LightHostModern.exe", profiles);
@@ -339,7 +448,8 @@ void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
         std::shared_ptr<const lightHostModern::ipc::PipePeer> peer;
         const auto snapshot = winrt::to_string(lightHostModern::ipc::requestAsync(client, pipe, "snapshot-manifest", 5000, {}, &peer).get());
         const auto session = lightHostModern::ipc::extractString(snapshot, "hostSession");
-        scenarios::require(peer && !session.empty(), "Source build host snapshot failed");
+        REQUIRE(peer != nullptr);
+        REQUIRE(!session.empty());
 
         lightHostModern::RuntimeProfile unprofiled;
         unprofiled.test = false;
@@ -365,9 +475,9 @@ void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
         const auto looseRoot = root.path / (L"loose-" + std::to_wstring(++index));
         const auto shell = looseRoot / relativeShell;
         fs::create_directories(shell.parent_path());
-        fs::copy_file(executables[0], looseRoot / L"LightHostModern.exe");
-        fs::copy_file(executables[1], looseRoot / L"LightHostModernUpdateHelper.exe");
-        fs::copy_file(executables[2], shell);
+        fs::copy_file(executables.host, looseRoot / L"LightHostModern.exe");
+        fs::copy_file(executables.helper, looseRoot / L"LightHostModernUpdateHelper.exe");
+        fs::copy_file(executables.winui, shell);
 
         const auto profiles = looseRoot / L"profiles";
         FixtureHost running(looseRoot / L"LightHostModern.exe", profiles);
@@ -381,7 +491,8 @@ void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
         std::shared_ptr<const lightHostModern::ipc::PipePeer> peer;
         const auto snapshot = winrt::to_string(lightHostModern::ipc::requestAsync(client, pipe, "snapshot-manifest", 5000, {}, &peer).get());
         const auto session = lightHostModern::ipc::extractString(snapshot, "hostSession");
-        scenarios::require(peer && !session.empty(), "Loose layout host snapshot failed");
+        REQUIRE(peer != nullptr);
+        REQUIRE(!session.empty());
 
         for (const bool testFlag : {false, true})
         {
@@ -401,25 +512,25 @@ void testSourceAndLooseReleaseDiscovery(wchar_t** executables)
     }
 }
 
-void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar_t** executables)
+void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, const AuthorityExecutables& executables)
 {
     FixtureDirectory root;
     TestSigningKey signingKey;
     const auto staging = root.path / L"payload";
     const auto shellRelative = fs::path(L"WinUI/x64/Release/LightHostModern.WinUI/LightHostModernWinUI.exe");
     fs::create_directories((staging / shellRelative).parent_path());
-    fs::copy_file(executables[0], staging / L"LightHostModern.exe");
-    fs::copy_file(executables[1], staging / L"LightHostModernUpdateHelper.exe");
-    fs::copy_file(executables[2], staging / shellRelative);
+    fs::copy_file(executables.host, staging / L"LightHostModern.exe");
+    fs::copy_file(executables.helper, staging / L"LightHostModernUpdateHelper.exe");
+    fs::copy_file(executables.winui, staging / shellRelative);
 
     auto payload = staging;
     if (distribution == Distribution::portable)
     {
-        fs::copy_file(executables[3], staging / L"LightHostModernScanner.exe");
-        fs::copy_file(executables[4], root.path / L"LightHostModern.exe");
+        fs::copy_file(executables.scanner, staging / L"LightHostModernScanner.exe");
+        fs::copy_file(executables.launcher, root.path / L"LightHostModern.exe");
         const std::string release = R"({"name":"LightHostModern","version":"2.0.0","platform":"x64"})";
-        write(staging / L"release-info.json", release);
-        write(root.path / L"release-info.json", release);
+        writeTextFile(staging / L"release-info.json", release);
+        writeTextFile(root.path / L"release-info.json", release);
         std::string inventory = R"({"formatVersion":1,"version":"2.0.0","platform":"x64","files":[)";
         const auto entry = [&](const fs::path& relative) {
             return "{\"path\":\"" + relative.generic_string() + "\",\"size\":" + std::to_string(fs::file_size(staging / relative))
@@ -428,13 +539,13 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
         inventory += entry(L"LightHostModern.exe") + ',' + entry(L"LightHostModernScanner.exe") + ','
             + entry(L"LightHostModernUpdateHelper.exe") + ',' + entry(shellRelative) + ',' + entry(L"release-info.json") + "]}";
         const auto inventoryPath = staging / L"payload-manifest.json";
-        write(inventoryPath, inventory);
+        writeTextFile(inventoryPath, inventory);
         const auto hash = winrt::to_string(fileDigest(inventoryPath));
         const auto id = "2.0.0-" + hash.substr(0, 24);
         fs::create_directory(root.path / L"versions");
         payload = root.path / L"versions" / id;
         fs::rename(staging, payload);
-        write(root.path / L"portable-layout.json", "{\"formatVersion\":1,\"launcherVersion\":1,\"initial\":{\"id\":\""
+        writeTextFile(root.path / L"portable-layout.json", "{\"formatVersion\":1,\"launcherVersion\":1,\"initial\":{\"id\":\""
             + id + "\",\"inventoryHash\":\"" + hash + "\"}}");
     }
 
@@ -452,7 +563,8 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
     std::shared_ptr<const lightHostModern::ipc::PipePeer> peer;
     const auto snapshot = winrt::to_string(lightHostModern::ipc::requestAsync(client, pipe, "snapshot-manifest", 5000, {}, &peer).get());
     const auto session = lightHostModern::ipc::extractString(snapshot, "hostSession");
-    scenarios::require(peer && !session.empty(), "Canonical host snapshot failed");
+    REQUIRE(peer != nullptr);
+    REQUIRE(!session.empty());
 
     lightHostModern::RuntimeProfile testEnv;
     testEnv.test = true;
@@ -468,10 +580,10 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
         auto service = std::make_shared<lightHostModern::ui::UpdateService>();
         service->checkWithEnvironmentAsync(L"2.0.0", pipe, session, peer,
             {shell, testEnv, fixture.metadataFile, &signingKey.trusted, 1, distOverride}).get();
-        scenarios::require(service->latest.available && !service->latest.artifactUrl.empty(),
-            "Valid canonical packaged layout did not enable in-app update");
+        REQUIRE(service->latest.available);
+        REQUIRE(!service->latest.artifactUrl.empty());
         const auto expectedName = distribution == Distribution::installed ? L"LightHostModern-2.0.1-Setup.msi" : L"LightHostModern-v2.0.1-Portable.zip";
-        scenarios::require(service->latest.artifact.name == expectedName, "Unexpected artifact selected for distribution");
+        REQUIRE(service->latest.artifact.name == expectedName);
     }
 
     // 2. Missing pipe peer keeps public discovery working and blocks in-app action
@@ -507,7 +619,10 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
     //    tampering after a valid check refuses helper launch inside downloadAsync.
     {
         const auto helperSize = fs::file_size(paths.helper);
-        { std::ofstream changed(paths.helper, std::ios::binary | std::ios::app); changed.put('\0'); }
+        {
+            std::ofstream changed(paths.helper, std::ios::binary | std::ios::app);
+            changed.put('\0');
+        }
         auto service = std::make_shared<lightHostModern::ui::UpdateService>();
         service->checkWithEnvironmentAsync(L"2.0.0", pipe, session, peer,
             {shell, testEnv, fixture.metadataFile, &signingKey.trusted, 1, distOverride}).get();
@@ -518,42 +633,64 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
         }
         else
         {
-            scenarios::require(service->latest.available, "Installed helper mismatch broke public discovery");
+            REQUIRE(service->latest.available);
         }
 
         // Valid check followed by helper tamper before launch
         service->checkWithEnvironmentAsync(L"2.0.0", pipe, session, peer,
             {shell, testEnv, fixture.metadataFile, &signingKey.trusted, 1, distOverride}).get();
-        scenarios::require(service->latest.available && !service->latest.artifactUrl.empty(), "Re-check failed after restoring helper");
-        { std::ofstream changed(paths.helper, std::ios::binary | std::ios::app); changed.put('\0'); }
-        expect("helper_identity_mismatch", [&] { service->downloadAsync([](auto) {}).get(); });
+        REQUIRE(service->latest.available);
+        REQUIRE(!service->latest.artifactUrl.empty());
+        {
+            std::ofstream changed(paths.helper, std::ios::binary | std::ios::app);
+            changed.put('\0');
+        }
+        expectError("helper_identity_mismatch", [&] { service->downloadAsync([](auto) {}).get(); });
         fs::resize_file(paths.helper, helperSize);
-        scenarios::require(service->lastError == "helper_identity_mismatch" && !service->updatePeer(),
-            "Tampered helper was not rejected before launch");
-        scenarios::require(!hasAnyHelperResult(updatesRoot), "Tampered helper produced an execution result");
+        REQUIRE(service->lastError == "helper_identity_mismatch");
+        REQUIRE(!service->updatePeer());
+        REQUIRE(!hasAnyHelperResult(updatesRoot));
     }
 }
 }
 
-int wmain(int argc, wchar_t** argv)
+int main(int argc, char** argv)
 {
-    if (argc != 6) return 1;
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    scenarios::Runner tests;
-    const auto runWinRt = [&](const char* name, auto&& work) {
-        tests.run(name, [&] {
-            try { work(); }
-            catch (const winrt::hresult_error& error) { throw std::runtime_error(winrt::to_string(error.message())); }
-        });
-    };
-    tests.run("Flat installed fixture verifies both helper launch paths", [&] { testLayout(Distribution::installed, argv + 1); });
-    tests.run("Versioned portable inventory verifies both helper launch paths", [&] { testLayout(Distribution::portable, argv + 1); });
-    runWinRt("Source and loose builds discover public releases without in-app authority", [&] { testSourceAndLooseReleaseDiscovery(argv + 1); });
-    runWinRt("Canonical installed layout enforces peer/host/helper authority while keeping discovery", [&] {
-        testPackagedDiscoveryAndIdentityMismatches(Distribution::installed, argv + 1);
-    });
-    runWinRt("Canonical portable layout enforces peer/host/helper authority while keeping discovery", [&] {
-        testPackagedDiscoveryAndIdentityMismatches(Distribution::portable, argv + 1);
-    });
-    return tests.result();
+    Catch::Session session;
+    auto cli = session.cli()
+        | Catch::Clara::Opt(cliPaths.host, "host")["--host-exe"]("Path to LightHostModern.exe")
+        | Catch::Clara::Opt(cliPaths.helper, "helper")["--helper-exe"]("Path to LightHostModernUpdateHelper.exe")
+        | Catch::Clara::Opt(cliPaths.winui, "winui")["--winui-exe"]("Path to LightHostModernWinUI.exe")
+        | Catch::Clara::Opt(cliPaths.scanner, "scanner")["--scanner-exe"]("Path to LightHostModernScanner.exe")
+        | Catch::Clara::Opt(cliPaths.launcher, "launcher")["--launcher-exe"]("Path to LightHostModernLauncher.exe");
+    session.cli(cli);
+    const int parseResult = session.applyCommandLine(argc, argv);
+    if (parseResult != 0)
+        return parseResult;
+    return session.run();
+}
+
+TEST_CASE("Flat installed fixture verifies both helper launch paths", "[update][authority]")
+{
+    testLayout(Distribution::installed, requireExecutables());
+}
+
+TEST_CASE("Versioned portable inventory verifies both helper launch paths", "[update][authority]")
+{
+    testLayout(Distribution::portable, requireExecutables());
+}
+
+TEST_CASE("Source and loose builds discover public releases without in-app authority", "[update][authority]")
+{
+    testSourceAndLooseReleaseDiscovery(requireExecutables());
+}
+
+TEST_CASE("Canonical installed layout enforces peer, host, and helper authority while keeping discovery", "[update][authority]")
+{
+    testPackagedDiscoveryAndIdentityMismatches(Distribution::installed, requireExecutables());
+}
+
+TEST_CASE("Canonical portable layout enforces peer, host, and helper authority while keeping discovery", "[update][authority]")
+{
+    testPackagedDiscoveryAndIdentityMismatches(Distribution::portable, requireExecutables());
 }

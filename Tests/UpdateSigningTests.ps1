@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $repo 'Utilities/Update Signing.ps1')
-if (!$VerifierExecutable) { $VerifierExecutable = Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernUpdateTests.exe' }
+if (!$VerifierExecutable) { $VerifierExecutable = Join-Path $repo 'out/build/windows-vs2022/Release/LightHostModernTestTool.exe' }
 $verifier = (Get-Item -LiteralPath $VerifierExecutable).FullName
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo ('out/signing-setup-test-' + [guid]::NewGuid().ToString('N')) }
 $root = [IO.Path]::GetFullPath($OutputDirectory)

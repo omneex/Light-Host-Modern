@@ -11,8 +11,26 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(LIGHTHOST_REALTIME_AUDIT "Instrument this host executable's callback allocations in Release validation builds" OFF)
 
+include(FetchContent)
 include(CTest)
 if(BUILD_TESTING)
+    set(LIGHTHOST_CATCH2_DIR "" CACHE PATH "Optional local Catch2 checkout")
+    set(CATCH_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    if(LIGHTHOST_CATCH2_DIR)
+        set(catch2_SOURCE_DIR "${LIGHTHOST_CATCH2_DIR}")
+        add_subdirectory("${LIGHTHOST_CATCH2_DIR}" "${CMAKE_BINARY_DIR}/Catch2")
+    else()
+        FetchContent_Declare(Catch2
+            URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.8.1.tar.gz
+            URL_HASH SHA256=18b3f70ac80fccc340d8c6ff0f339b2ae64944782f8d2fca2bd705cf47cadb79
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_MakeAvailable(Catch2)
+    endif()
+    list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
+    include(Catch)
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME release-performance-report-analysis COMMAND "${Python3_EXECUTABLE}" -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_performance_analysis.py")
@@ -20,23 +38,44 @@ if(BUILD_TESTING)
     endif()
     add_executable(LightHostModernCallbackMeasurementTests Tests/CallbackMeasurementTests.cpp)
     target_include_directories(LightHostModernCallbackMeasurementTests PRIVATE Source)
-    add_test(NAME callback-performance-measurement COMMAND LightHostModernCallbackMeasurementTests)
-    set_tests_properties(callback-performance-measurement PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernCallbackMeasurementTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernCallbackMeasurementTests PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernCallbackMeasurementTests
+        TEST_PREFIX "callback-performance-measurement::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernMeterTests Tests/MeterTests.cpp)
     target_include_directories(LightHostModernMeterTests PRIVATE Source)
-    add_test(NAME audio-rms-peak-and-clipping COMMAND LightHostModernMeterTests)
+    target_compile_definitions(LightHostModernMeterTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernMeterTests PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernMeterTests
+        TEST_PREFIX "audio-rms-peak-and-clipping::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernRuntimeProfileTests Tests/RuntimeProfileTests.cpp)
     target_include_directories(LightHostModernRuntimeProfileTests PRIVATE Source)
-    add_test(NAME runtime-profile-isolation COMMAND LightHostModernRuntimeProfileTests)
-    set_tests_properties(runtime-profile-isolation PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernRuntimeProfileTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernRuntimeProfileTests PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernRuntimeProfileTests
+        TEST_PREFIX "runtime-profile-isolation::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernOperationRegistryTests Tests/OperationRegistryTests.cpp)
     target_include_directories(LightHostModernOperationRegistryTests PRIVATE Source)
-    add_test(NAME ipc-operation-retention COMMAND LightHostModernOperationRegistryTests)
-    set_tests_properties(ipc-operation-retention PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernOperationRegistryTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernOperationRegistryTests PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernOperationRegistryTests
+        TEST_PREFIX "ipc-operation-retention::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernIpcTests Tests/IpcTests.cpp)
     target_include_directories(LightHostModernIpcTests PRIVATE Source)
-    add_test(NAME ipc-lifetime-and-transport COMMAND LightHostModernIpcTests)
-    set_tests_properties(ipc-lifetime-and-transport PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernIpcTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernIpcTests PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernIpcTests
+        TEST_PREFIX "ipc-lifetime-and-transport::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     if(MSVC)
         add_executable(LightHostModernWinUiTransportTests Tests/WinUiTransportTests.cpp)
         set(_program_files_x86 "ProgramFiles(x86)")
@@ -45,22 +84,26 @@ if(BUILD_TESTING)
                   "$ENV{${_program_files_x86}}/Windows Kits/10/Include/${CMAKE_SYSTEM_VERSION}/cppwinrt"
             REQUIRED)
         target_include_directories(LightHostModernWinUiTransportTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
-        target_link_libraries(LightHostModernWinUiTransportTests PRIVATE windowsapp)
+        target_compile_definitions(LightHostModernWinUiTransportTests PRIVATE NOMINMAX)
+        target_link_libraries(LightHostModernWinUiTransportTests PRIVATE windowsapp Catch2::Catch2WithMain)
         set_property(TARGET LightHostModernWinUiTransportTests PROPERTY CXX_STANDARD 20)
         target_compile_options(LightHostModernWinUiTransportTests PRIVATE /utf-8)
-        add_test(NAME winui-json-and-async-transport COMMAND LightHostModernWinUiTransportTests)
-        set_tests_properties(winui-json-and-async-transport PROPERTIES TIMEOUT 20)
+        catch_discover_tests(LightHostModernWinUiTransportTests
+            TEST_PREFIX "winui-json-and-async-transport::"
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES LABELS "unit" TIMEOUT 20)
         add_executable(LightHostModernLateTransportTests Tests/LateTransportTests.cpp)
         target_include_directories(LightHostModernLateTransportTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
-        target_link_libraries(LightHostModernLateTransportTests PRIVATE windowsapp)
+        target_compile_definitions(LightHostModernLateTransportTests PRIVATE NOMINMAX)
+        target_link_libraries(LightHostModernLateTransportTests PRIVATE windowsapp Catch2::Catch2)
         set_property(TARGET LightHostModernLateTransportTests PROPERTY CXX_STANDARD 20)
         target_compile_options(LightHostModernLateTransportTests PRIVATE /utf-8)
-        add_test(NAME winui-late-operation-reconciliation COMMAND LightHostModernLateTransportTests)
-        set_tests_properties(winui-late-operation-reconciliation PROPERTIES TIMEOUT 20)
+        catch_discover_tests(LightHostModernLateTransportTests
+            TEST_PREFIX "winui-late-operation-reconciliation::"
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES LABELS "unit" TIMEOUT 20)
     endif()
 endif()
-
-include(FetchContent)
 
 set(LIGHTHOST_JUCE_DIR "" CACHE PATH "Optional local JUCE checkout")
 set(LIGHTHOST_VST3_SDK_DIR "" CACHE PATH "Optional local VST3 SDK checkout")
@@ -103,48 +146,64 @@ endif()
 
 if(BUILD_TESTING)
     add_executable(LightHostModernPluginInstanceTests Tests/PluginInstanceTests.cpp)
+    target_include_directories(LightHostModernPluginInstanceTests PRIVATE Source)
+    target_compile_definitions(LightHostModernPluginInstanceTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 NOMINMAX)
+    target_compile_options(LightHostModernPluginInstanceTests PRIVATE /utf-8)
+    target_link_libraries(LightHostModernPluginInstanceTests PRIVATE juce::juce_audio_processors_headless juce::juce_cryptography Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernPluginInstanceTests
+        TEST_PREFIX "plugin-instance-identity-and-legacy-adapter::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 20)
     add_executable(LightHostModernPreferenceMigrationTests Tests/PreferenceMigrationTests.cpp)
     target_include_directories(LightHostModernPreferenceMigrationTests PRIVATE Source)
     target_compile_definitions(LightHostModernPreferenceMigrationTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
-    target_link_libraries(LightHostModernPreferenceMigrationTests PRIVATE juce::juce_data_structures juce::juce_cryptography)
-    add_test(NAME product-preference-migration COMMAND LightHostModernPreferenceMigrationTests)
-    target_include_directories(LightHostModernPluginInstanceTests PRIVATE Source)
-    target_compile_definitions(LightHostModernPluginInstanceTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
-    target_compile_options(LightHostModernPluginInstanceTests PRIVATE /utf-8)
-    target_link_libraries(LightHostModernPluginInstanceTests PRIVATE juce::juce_audio_processors_headless juce::juce_cryptography)
-    add_test(NAME plugin-instance-identity-and-legacy-adapter COMMAND LightHostModernPluginInstanceTests)
-    set_tests_properties(plugin-instance-identity-and-legacy-adapter PROPERTIES TIMEOUT 20)
+    target_link_libraries(LightHostModernPreferenceMigrationTests PRIVATE juce::juce_data_structures juce::juce_cryptography Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernPreferenceMigrationTests
+        TEST_PREFIX "product-preference-migration::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernSessionTests Tests/SessionPersistenceTests.cpp Source/SessionStore.cpp)
     target_include_directories(LightHostModernSessionTests PRIVATE Source)
-    target_compile_definitions(LightHostModernSessionTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    target_compile_definitions(LightHostModernSessionTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 NOMINMAX)
     target_compile_options(LightHostModernSessionTests PRIVATE /utf-8)
-    target_link_libraries(LightHostModernSessionTests PRIVATE juce::juce_audio_processors_headless juce::juce_cryptography)
-    add_test(NAME session-atomic-persistence-and-recovery COMMAND LightHostModernSessionTests)
-    set_tests_properties(session-atomic-persistence-and-recovery PROPERTIES TIMEOUT 30)
+    target_link_libraries(LightHostModernSessionTests PRIVATE juce::juce_audio_processors_headless juce::juce_cryptography Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernSessionTests
+        TEST_PREFIX "session-atomic-persistence-and-recovery::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
     add_executable(LightHostModernProtocolTests Tests/ProtocolTests.cpp)
     target_include_directories(LightHostModernProtocolTests PRIVATE Source)
-    target_compile_definitions(LightHostModernProtocolTests PRIVATE JUCE_USE_CURL=0)
-    target_link_libraries(LightHostModernProtocolTests PRIVATE juce::juce_core)
-    add_test(NAME ipc-versioned-protocol COMMAND LightHostModernProtocolTests)
+    target_compile_definitions(LightHostModernProtocolTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
+    target_link_libraries(LightHostModernProtocolTests PRIVATE juce::juce_core Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernProtocolTests
+        TEST_PREFIX "ipc-versioned-protocol::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
 
     add_executable(LightHostModernStateSyncTests Tests/StateSyncTests.cpp)
     target_include_directories(LightHostModernStateSyncTests PRIVATE Source)
-    target_compile_definitions(LightHostModernStateSyncTests PRIVATE JUCE_USE_CURL=0)
-    target_link_libraries(LightHostModernStateSyncTests PRIVATE juce::juce_core)
-    add_test(NAME state-events-and-immutable-snapshots COMMAND LightHostModernStateSyncTests)
-    set_tests_properties(ipc-versioned-protocol PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernStateSyncTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
+    target_link_libraries(LightHostModernStateSyncTests PRIVATE juce::juce_core Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernStateSyncTests
+        TEST_PREFIX "state-events-and-immutable-snapshots::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 20)
     add_executable(LightHostModernDevicePolicyTests Tests/DevicePolicyTests.cpp)
     target_include_directories(LightHostModernDevicePolicyTests PRIVATE Source)
-    target_compile_definitions(LightHostModernDevicePolicyTests PRIVATE JUCE_USE_CURL=0)
-    target_link_libraries(LightHostModernDevicePolicyTests PRIVATE juce::juce_audio_devices)
-    add_test(NAME device-creation-policy COMMAND LightHostModernDevicePolicyTests)
-    set_tests_properties(device-creation-policy PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernDevicePolicyTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
+    target_link_libraries(LightHostModernDevicePolicyTests PRIVATE juce::juce_audio_devices Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernDevicePolicyTests
+        TEST_PREFIX "device-creation-policy::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     add_executable(LightHostModernDeviceRecoveryTests Tests/DeviceRecoveryTests.cpp Source/DeviceController.cpp)
     target_include_directories(LightHostModernDeviceRecoveryTests PRIVATE Source)
-    target_compile_definitions(LightHostModernDeviceRecoveryTests PRIVATE JUCE_USE_CURL=0)
-    target_link_libraries(LightHostModernDeviceRecoveryTests PRIVATE juce::juce_audio_devices juce::juce_data_structures juce::juce_cryptography)
-    add_test(NAME device-recovery-scenarios COMMAND LightHostModernDeviceRecoveryTests)
-    set_tests_properties(device-recovery-scenarios PROPERTIES TIMEOUT 20)
+    target_compile_definitions(LightHostModernDeviceRecoveryTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
+    target_link_libraries(LightHostModernDeviceRecoveryTests PRIVATE juce::juce_audio_devices juce::juce_data_structures juce::juce_cryptography Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernDeviceRecoveryTests
+        TEST_PREFIX "device-recovery-scenarios::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 20)
 endif()
 
 string(TOUPPER "${LIGHTHOST_VST2_PROVIDER}" LIGHTHOST_VST2_PROVIDER_UPPER)
@@ -302,16 +361,98 @@ juce_add_gui_app(LightHostModern
     PRODUCT_NAME "LightHostModern")
 
 if(BUILD_TESTING)
+    add_library(LightHostModernTestFixturesLib STATIC
+        Tests/Harness/TestFixtures.h
+        Tests/Harness/TestFixtures.cpp)
+    target_include_directories(LightHostModernTestFixturesLib
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Tests"
+        PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    target_compile_definitions(LightHostModernTestFixturesLib PUBLIC NOMINMAX)
+    target_compile_options(LightHostModernTestFixturesLib PRIVATE /utf-8)
+    target_link_libraries(LightHostModernTestFixturesLib PUBLIC LightHostModernCore msi bcrypt winhttp shell32)
+
+    add_executable(LightHostModernTestTool Tests/Harness/TestToolMain.cpp)
+    target_compile_options(LightHostModernTestTool PRIVATE /utf-8)
+    target_include_directories(LightHostModernTestTool PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    target_link_libraries(LightHostModernTestTool PRIVATE LightHostModernTestFixturesLib)
+
+    add_library(LightHostModernIntegrationHarness STATIC
+        Tests/Harness/IntegrationHarness.h
+        Tests/Harness/NamedPipeIpcClient.h
+        Tests/Harness/NamedPipeIpcClient.cpp
+        Tests/Harness/ProcessInspect.h
+        Tests/Harness/ProcessInspect.cpp
+        Tests/Harness/IsolatedHostFixture.h
+        Tests/Harness/IsolatedHostFixture.cpp)
+    target_include_directories(LightHostModernIntegrationHarness
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source"
+            "${LIGHTHOST_ASIO_INCLUDE_DIR}"
+            ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    target_compile_definitions(LightHostModernIntegrationHarness PUBLIC NOMINMAX)
+    target_compile_options(LightHostModernIntegrationHarness PUBLIC /utf-8)
+    target_link_libraries(LightHostModernIntegrationHarness
+        PUBLIC
+            LightHostModernTestFixturesLib
+            LightHostModernCore
+            bcrypt
+            shell32)
+
+    add_executable(LightHostModernIntegrationTests
+        Tests/Integration/BackgroundReleaseIntegrationTests.cpp
+        Tests/Integration/CallbackMeasurementIntegrationTests.cpp
+        Tests/Integration/HardwareIntegrationTests.cpp
+        Tests/Integration/HostCommandConcurrencyTests.cpp
+        Tests/Integration/InstanceIntegrationTests.cpp
+        Tests/Integration/IsolatedAudioIntegrationTests.cpp
+        Tests/Integration/IsolatedHostIntegrationTests.cpp
+        Tests/Integration/MeterTransportIntegrationTests.cpp
+        Tests/Integration/MixerIntegrationTests.cpp
+        Tests/Integration/PluginPreferencesIntegrationTests.cpp
+        Tests/Integration/PortableUpdateIntegrationTests.cpp
+        Tests/Integration/ProfileDigestBenchmarkTests.cpp
+        Tests/Integration/ProfileEditIsolationTests.cpp
+        Tests/Integration/ProfileIntegrationTests.cpp
+        Tests/Integration/RealPluginIdentityIntegrationTests.cpp
+        Tests/Integration/ScanIntegrationTests.cpp
+        Tests/Integration/SessionIntegrationTests.cpp
+        Tests/Integration/SettingsResetIntegrationTests.cpp
+        Tests/Integration/StateIntegrationTests.cpp)
+    target_link_libraries(LightHostModernIntegrationTests PRIVATE LightHostModernIntegrationHarness Catch2::Catch2WithMain)
+    add_dependencies(LightHostModernIntegrationTests
+        LightHostModern LightHostModernUpdateHelperBaselineFixture LHFixture_VST3)
+    catch_discover_tests(LightHostModernIntegrationTests
+        TEST_SPEC "[integration]"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "integration" TIMEOUT 180)
+
+    add_executable(LightHostModernIntegrationHarnessTests Tests/IntegrationHarnessTests.cpp)
+    target_link_libraries(LightHostModernIntegrationHarnessTests
+        PRIVATE
+            LightHostModernIntegrationHarness
+            Catch2::Catch2)
+    catch_discover_tests(LightHostModernIntegrationHarnessTests
+        TEST_PREFIX "integration-harness::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
+
     add_executable(LightHostModernRealtimeTests Tests/RealtimeTests.cpp Source/RealtimeAllocationAudit.cpp)
-    target_link_libraries(LightHostModernRealtimeTests PRIVATE LightHostModernCore)
+    target_compile_definitions(LightHostModernRealtimeTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernRealtimeTests PRIVATE LightHostModernCore Catch2::Catch2WithMain)
     target_include_directories(LightHostModernRealtimeTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
-    add_test(NAME realtime-channels-segments-and-bypass COMMAND LightHostModernRealtimeTests)
-    set_tests_properties(realtime-channels-segments-and-bypass PROPERTIES TIMEOUT 30)
+    catch_discover_tests(LightHostModernRealtimeTests
+        TEST_PREFIX "realtime-channels-segments-and-bypass::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
     add_executable(LightHostModernPluginAutosaveTests Tests/PluginAutosaveTests.cpp)
-    target_link_libraries(LightHostModernPluginAutosaveTests PRIVATE LightHostModernCore)
+    target_compile_definitions(LightHostModernPluginAutosaveTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernPluginAutosaveTests PRIVATE LightHostModernCore Catch2::Catch2WithMain)
     target_include_directories(LightHostModernPluginAutosaveTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
-    add_test(NAME plugin-autosave-during-playback COMMAND LightHostModernPluginAutosaveTests)
-    set_tests_properties(plugin-autosave-during-playback PROPERTIES TIMEOUT 30)
+    catch_discover_tests(LightHostModernPluginAutosaveTests
+        TEST_PREFIX "plugin-autosave-during-playback::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
     # Opt-in real modules run in their own process under the Python deadline.
     # CTest remains self-contained and never downloads third-party binaries.
     add_executable(LightHostModernRealPluginTests EXCLUDE_FROM_ALL Tests/RealPluginTests.cpp Source/RealtimeAllocationAudit.cpp)
@@ -341,13 +482,19 @@ if(BUILD_TESTING)
     target_include_directories(LightHostModernWorkerFixture PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     target_compile_definitions(LightHostModernWorkerFixture PRIVATE LIGHTHOST_WORKER_TEST_FIXTURES=1)
     add_executable(LightHostModernIsolatedPluginTests Tests/IsolatedPluginTests.cpp Source/RealtimeAllocationAudit.cpp)
-    target_link_libraries(LightHostModernIsolatedPluginTests PRIVATE LightHostModernCore)
-    target_include_directories(LightHostModernIsolatedPluginTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    target_compile_definitions(LightHostModernIsolatedPluginTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernIsolatedPluginTests PRIVATE LightHostModernCore Catch2::Catch2)
+    target_include_directories(LightHostModernIsolatedPluginTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Tests" "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     add_dependencies(LightHostModernIsolatedPluginTests LightHostModernWorkerFixture)
-    add_test(NAME isolated-plugin-crash-hang-and-audio COMMAND LightHostModernIsolatedPluginTests "$<TARGET_FILE:LightHostModernWorkerFixture>")
-    set_tests_properties(isolated-plugin-crash-hang-and-audio PROPERTIES TIMEOUT 100)
-    add_executable(LightHostModernIsolatedRealPluginTests EXCLUDE_FROM_ALL Tests/IsolatedRealPluginTests.cpp)
-    target_link_libraries(LightHostModernIsolatedRealPluginTests PRIVATE LightHostModernCore)
+    catch_discover_tests(LightHostModernIsolatedPluginTests
+        TEST_PREFIX "isolated-plugin-crash-hang-and-audio::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 100
+                   ENVIRONMENT "LIGHTHOST_WORKER_FIXTURE=$<TARGET_FILE:LightHostModernWorkerFixture>")
+    # Opt-in batch and per-module JSON runner; deliberately excluded from CTest discovery.
+    add_executable(LightHostModernIsolatedRealPluginTests EXCLUDE_FROM_ALL
+        Tests/IsolatedRealPluginTests.cpp Tests/IsolatedRealPluginBatchTests.cpp)
+    target_link_libraries(LightHostModernIsolatedRealPluginTests PRIVATE LightHostModernCore Catch2::Catch2)
     target_include_directories(LightHostModernIsolatedRealPluginTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
     add_dependencies(LightHostModernIsolatedRealPluginTests LightHostModernWorker)
 endif()
@@ -418,51 +565,94 @@ if(BUILD_TESTING)
     add_executable(LightHostModernLegacyMigrationTests Tests/LegacyMigrationTests.cpp)
     target_include_directories(LightHostModernLegacyMigrationTests PRIVATE Source)
     target_compile_definitions(LightHostModernLegacyMigrationTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
-    target_link_libraries(LightHostModernLegacyMigrationTests PRIVATE juce::juce_core msi bcrypt winhttp shell32 version)
-    add_test(NAME legacy-cleanup-boundaries COMMAND LightHostModernLegacyMigrationTests)
+    target_link_libraries(LightHostModernLegacyMigrationTests PRIVATE juce::juce_core msi bcrypt winhttp shell32 version Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernLegacyMigrationTests
+        TEST_PREFIX "legacy-cleanup-boundaries::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
     target_include_directories(LightHostModernUpdateTests PRIVATE Source)
     target_compile_definitions(LightHostModernUpdateTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 NOMINMAX)
     target_compile_options(LightHostModernUpdateTests PRIVATE /utf-8)
-    target_link_libraries(LightHostModernUpdateTests PRIVATE juce::juce_core msi bcrypt winhttp shell32)
-    add_test(NAME update-streaming-validation-and-application COMMAND LightHostModernUpdateTests)
-    set_tests_properties(update-streaming-validation-and-application PROPERTIES TIMEOUT 30)
+    target_link_libraries(LightHostModernUpdateTests PRIVATE juce::juce_core msi bcrypt winhttp shell32 Catch2::Catch2WithMain)
+    catch_discover_tests(LightHostModernUpdateTests
+        TEST_PREFIX "update-streaming-validation-and-application::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
     if(MSVC)
         add_executable(LightHostModernUpdateHelperAuthorityTests Tests/UpdateHelperAuthorityTests.cpp)
-        target_include_directories(LightHostModernUpdateHelperAuthorityTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
-        target_link_libraries(LightHostModernUpdateHelperAuthorityTests PRIVATE windowsapp msi bcrypt winhttp shell32)
+        target_include_directories(LightHostModernUpdateHelperAuthorityTests PRIVATE Tests WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
+        target_compile_definitions(LightHostModernUpdateHelperAuthorityTests PRIVATE NOMINMAX)
+        target_link_libraries(LightHostModernUpdateHelperAuthorityTests PRIVATE windowsapp msi bcrypt winhttp shell32 Catch2::Catch2)
         set_property(TARGET LightHostModernUpdateHelperAuthorityTests PROPERTY CXX_STANDARD 20)
         target_compile_options(LightHostModernUpdateHelperAuthorityTests PRIVATE /utf-8)
         add_dependencies(LightHostModernUpdateHelperAuthorityTests LightHostModern LightHostModernUpdateHelper
             LightHostModernScanner LightHostModernLauncher)
-        add_test(NAME updater-helper-launch-authority COMMAND LightHostModernUpdateHelperAuthorityTests
-            "$<TARGET_FILE:LightHostModern>" "$<TARGET_FILE:LightHostModernUpdateHelper>"
-            "$<TARGET_FILE_DIR:LightHostModern>/WinUI/x64/$<CONFIG>/LightHostModern.WinUI/LightHostModernWinUI.exe"
-            "$<TARGET_FILE:LightHostModernScanner>" "$<TARGET_FILE:LightHostModernLauncher>")
-        set_tests_properties(updater-helper-launch-authority PROPERTIES TIMEOUT 85)
+        catch_discover_tests(LightHostModernUpdateHelperAuthorityTests
+            TEST_PREFIX "updater-helper-launch-authority::"
+            DISCOVERY_MODE PRE_TEST
+            EXTRA_ARGS
+                --host-exe "$<TARGET_FILE:LightHostModern>"
+                --helper-exe "$<TARGET_FILE:LightHostModernUpdateHelper>"
+                --winui-exe "$<TARGET_FILE_DIR:LightHostModern>/WinUI/x64/$<CONFIG>/LightHostModern.WinUI/LightHostModernWinUI.exe"
+                --scanner-exe "$<TARGET_FILE:LightHostModernScanner>"
+                --launcher-exe "$<TARGET_FILE:LightHostModernLauncher>"
+            PROPERTIES LABELS "unit" TIMEOUT 85)
     endif()
 endif()
 
 if(BUILD_TESTING)
     add_executable(LightHostModernScanProcessTests Tests/ScanProcessTests.cpp)
+    target_include_directories(LightHostModernScanProcessTests PRIVATE Source)
+    target_compile_definitions(LightHostModernScanProcessTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernScanProcessTests PRIVATE Catch2::Catch2 shell32)
+    catch_discover_tests(LightHostModernScanProcessTests
+        TEST_PREFIX "scanner-process-lifetime::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 15)
+
     add_executable(LightHostModernUiLifetimeTests Tests/UiProcessLifetimeTests.cpp)
     target_include_directories(LightHostModernUiLifetimeTests PRIVATE Source)
-    add_test(NAME ui-process-lifetime COMMAND LightHostModernUiLifetimeTests)
-    set_tests_properties(ui-process-lifetime PROPERTIES TIMEOUT 20)
+    target_compile_definitions(LightHostModernUiLifetimeTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernUiLifetimeTests PRIVATE Catch2::Catch2 shell32)
+    catch_discover_tests(LightHostModernUiLifetimeTests
+        TEST_PREFIX "ui-process-lifetime::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 20)
+
     add_executable(LightHostModernVerboseLogTests Tests/VerboseLogTests.cpp)
     target_include_directories(LightHostModernVerboseLogTests PRIVATE Source)
-    add_test(NAME verbose-capture-lifecycle-and-export COMMAND LightHostModernVerboseLogTests)
-    target_include_directories(LightHostModernScanProcessTests PRIVATE Source)
-    add_test(NAME scanner-process-lifetime COMMAND LightHostModernScanProcessTests)
-    set_tests_properties(scanner-process-lifetime PROPERTIES TIMEOUT 15)
+    target_compile_definitions(LightHostModernVerboseLogTests PRIVATE NOMINMAX)
+    target_compile_options(LightHostModernVerboseLogTests PRIVATE /utf-8)
+    target_link_libraries(LightHostModernVerboseLogTests PRIVATE Catch2::Catch2 shell32)
+    catch_discover_tests(LightHostModernVerboseLogTests
+        TEST_PREFIX "verbose-capture-lifecycle-and-export::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_executable(LightHostModernScanWorkerFixture Tests/Harness/ScanWorkerFixtureMain.cpp)
+    target_compile_definitions(LightHostModernScanWorkerFixture PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernScanWorkerFixture PRIVATE LightHostModernCore)
+    target_include_directories(LightHostModernScanWorkerFixture PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+
     add_executable(LightHostModernScanControllerTests Tests/ScanControllerTests.cpp)
-    add_executable(LightHostModernScanCacheTests Tests/ScanCacheJournalTests.cpp)
-    target_link_libraries(LightHostModernScanCacheTests PRIVATE LightHostModernCore)
-    target_include_directories(LightHostModernScanCacheTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
-    add_test(NAME scanner-cache-journal-recovery COMMAND LightHostModernScanCacheTests)
-    target_link_libraries(LightHostModernScanControllerTests PRIVATE LightHostModernCore Advapi32)
+    target_compile_definitions(LightHostModernScanControllerTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernScanControllerTests PRIVATE LightHostModernCore Advapi32 Catch2::Catch2WithMain)
     target_include_directories(LightHostModernScanControllerTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
-    add_test(NAME scanner-controller-results COMMAND LightHostModernScanControllerTests)
-    set_tests_properties(scanner-controller-results PROPERTIES TIMEOUT 30)
+    add_dependencies(LightHostModernScanControllerTests LightHostModernScanWorkerFixture)
+    catch_discover_tests(LightHostModernScanControllerTests
+        TEST_PREFIX "scanner-controller-results::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 30
+                   ENVIRONMENT "LIGHTHOST_SCAN_WORKER_FIXTURE=$<TARGET_FILE:LightHostModernScanWorkerFixture>")
+
+    add_executable(LightHostModernScanCacheTests Tests/ScanCacheJournalTests.cpp)
+    target_compile_definitions(LightHostModernScanCacheTests PRIVATE NOMINMAX)
+    target_link_libraries(LightHostModernScanCacheTests PRIVATE LightHostModernCore Catch2::Catch2)
+    target_include_directories(LightHostModernScanCacheTests PRIVATE "${LIGHTHOST_ASIO_INCLUDE_DIR}" ${LIGHTHOST_VST2_INCLUDE_DIRS})
+    catch_discover_tests(LightHostModernScanCacheTests
+        TEST_PREFIX "scanner-cache-journal-recovery::"
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS "unit" TIMEOUT 20)
 endif()
 
 juce_generate_juce_header(LightHostModern)

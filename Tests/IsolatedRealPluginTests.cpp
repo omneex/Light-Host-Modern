@@ -4,6 +4,7 @@
 #include <iostream>
 #include <thread>
 #include <shellapi.h>
+#include <catch2/catch_session.hpp>
 
 void lightHostModernLog(const juce::String&) {}
 void setLightHostModernCrashContext(const juce::String&) {}
@@ -16,7 +17,7 @@ template<class Predicate> void await(Predicate ready) {
     while (!ready()) { if (GetTickCount64() > deadline) throw std::runtime_error("Isolated real plugin timed out"); Thread::sleep(5); }
 }
 }
-int main()
+static int runSinglePlugin()
 {
     ScopedJuceInitialiser_GUI initialization;
     int count = 0; auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -60,4 +61,18 @@ int main()
         }
         fields.setProperty("classes", classes); fields.setProperty("passed", true); report.replaceWithText(JSON::toString(result)); std::cout << JSON::toString(result) << '\n'; return 0;
     } catch (const std::exception& e) { fields.setProperty("passed", false); fields.setProperty("error", String::fromUTF8(e.what())); report.replaceWithText(JSON::toString(result)); std::cerr << e.what() << '\n'; return 1; }
+}
+
+int main(int argc, char** argv)
+{
+    int count = 0;
+    auto** wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
+    const bool single = wideArgs && count == 5 && wideArgs[1][0] != L'-' && wideArgs[1][0] != L'[';
+    if (wideArgs) LocalFree(wideArgs);
+    if (single) return runSinglePlugin();
+    if (argc == 1) {
+        std::cerr << "Use <worker> <format> <module> <report>, or select [.real-plugin] with LIGHTHOST_ISOLATED_REAL_PLUGIN_PATHS set to a JSON array.\n";
+        return 2;
+    }
+    return Catch::Session().run(argc, argv);
 }
