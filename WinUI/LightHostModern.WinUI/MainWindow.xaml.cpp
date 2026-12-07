@@ -2793,14 +2793,14 @@ namespace winrt::LightHostModernWinUI::implementation
             if (windowClosing) co_return;
             winUILog("Release check completed: " + to_string(updateService->latest.version) + (updateService->latest.available ? " (newer release)." : " (no newer release)."));
             notifyAvailableRelease();
+            if (Pages().SettingsLoaded())
+                UpdateAvailableCard().Visibility(updateService->latest.available ? Visibility::Visible : Visibility::Collapsed);
             if (updateService->latest.available && Pages().SettingsLoaded())
             {
-                updateDownloadButtonText();
                 UpdateAvailableBodyText().Text(localization.format(
                     "settings.update.bodyVersion",
                     L"LightHostModern {0} is available.",
                     { updateService->latest.version }));
-                UpdateAvailableCard().Visibility(Visibility::Visible);
                 updateDownloadButtonText();
                 winUILog("Update available: " + to_string(updateService->latest.version));
             }
