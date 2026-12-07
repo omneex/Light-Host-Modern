@@ -426,6 +426,20 @@ if(BUILD_TESTING)
     target_link_libraries(LightHostModernUpdateTests PRIVATE juce::juce_core msi bcrypt winhttp shell32)
     add_test(NAME update-streaming-validation-and-application COMMAND LightHostModernUpdateTests)
     set_tests_properties(update-streaming-validation-and-application PROPERTIES TIMEOUT 30)
+    if(MSVC)
+        add_executable(LightHostModernUpdateHelperAuthorityTests Tests/UpdateHelperAuthorityTests.cpp)
+        target_include_directories(LightHostModernUpdateHelperAuthorityTests PRIVATE WinUI/LightHostModern.WinUI "${LIGHTHOST_CPPWINRT_INCLUDE_DIR}")
+        target_link_libraries(LightHostModernUpdateHelperAuthorityTests PRIVATE windowsapp msi bcrypt winhttp shell32)
+        set_property(TARGET LightHostModernUpdateHelperAuthorityTests PROPERTY CXX_STANDARD 20)
+        target_compile_options(LightHostModernUpdateHelperAuthorityTests PRIVATE /utf-8)
+        add_dependencies(LightHostModernUpdateHelperAuthorityTests LightHostModern LightHostModernUpdateHelper
+            LightHostModernScanner LightHostModernLauncher)
+        add_test(NAME updater-helper-launch-authority COMMAND LightHostModernUpdateHelperAuthorityTests
+            "$<TARGET_FILE:LightHostModern>" "$<TARGET_FILE:LightHostModernUpdateHelper>"
+            "$<TARGET_FILE_DIR:LightHostModern>/WinUI/x64/$<CONFIG>/LightHostModern.WinUI/LightHostModernWinUI.exe"
+            "$<TARGET_FILE:LightHostModernScanner>" "$<TARGET_FILE:LightHostModernLauncher>")
+        set_tests_properties(updater-helper-launch-authority PROPERTIES TIMEOUT 85)
+    endif()
 endif()
 
 if(BUILD_TESTING)

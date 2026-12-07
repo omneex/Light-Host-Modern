@@ -132,51 +132,6 @@ int main(int argc, char** argv)
         catch (const std::exception&) { std::cerr << "manifest_read_failed\n"; return 1; }
     }
     scenarios::Runner runner;
-    if (argc == 3 && std::string(argv[1]) == "--helper-identity-controls")
-    {
-        const auto source = std::filesystem::absolute(juce::String::fromUTF8(argv[2]).toWideCharPointer());
-        for (const auto layout : {Distribution::installed, Distribution::portable})
-        {
-            runner.run(layout == Distribution::installed ? "Genuine helper starts from a flat installation layout"
-                : "Genuine helper starts from a versioned portable layout", [&] {
-                const auto root = directory();
-                const auto payload = layout == Distribution::installed ? root : root / L"versions" / L"2.0.0-fixture";
-                const auto shell = payload / L"WinUI/x64/Release/LightHostModern.WinUI/LightHostModernWinUI.exe";
-                std::filesystem::create_directories(shell.parent_path());
-                if (layout == Distribution::portable)
-                {
-                    FileOutput file(root / L"portable-layout.json");
-                    file.write("{}", 2);
-                    file.flush();
-                }
-                const auto paths = resolveUpdatePaths(shell, false);
-                require(sameUpdatePath(paths.helper, payload / L"LightHostModernUpdateHelper.exe")
-                    && (paths.portableRoot.empty() == (layout == Distribution::installed)), "test_layout_mismatch");
-                std::filesystem::copy_file(source, paths.helper);
-                const auto digest = fileDigest(paths.helper);
-                for (const bool cacheCopy : {false, true})
-                {
-                    const auto operation = directory();
-                    const auto package = operation / L"missing-package";
-                    const std::vector<std::wstring> arguments{L"--mode", L"validate-signed", L"--operation", operation.wstring(),
-                        L"--package", package.wstring(), L"--distribution", layout == Distribution::installed ? L"installed" : L"portable",
-                        L"--version", L"v2.0.0", L"--size", L"1"};
-                    expect("helper_identity_mismatch", [&] {
-                        (void) launchVerifiedUpdateHelper(paths, std::wstring(64, L'0'), operation, cacheCopy, arguments);
-                    });
-                    scenarios::require(!std::filesystem::exists(operation / L"update-result.json"),
-                        "A helper ran after an identity failure");
-                    const auto process = launchVerifiedUpdateHelper(paths, digest, operation, cacheCopy, arguments);
-                    scenarios::require(WaitForSingleObject(process.value, 15000) == WAIT_OBJECT_0,
-                        "The genuine helper did not finish its isolated validation");
-                    const auto result = readObject(operation / L"update-result.json");
-                    scenarios::require(result["state"].toString() == "package_unavailable",
-                        "The genuine helper did not reach validation of the missing package");
-                }
-            });
-        }
-        return runner.result();
-    }
     if (argc == 2 && std::string(argv[1]) == "--background-release") { backgroundReleaseTests::run(runner); return runner.result(); }
     if (argc == 2) { realPortablePackageScenario(runner, std::filesystem::absolute(juce::String::fromUTF8(argv[1]).toWideCharPointer())); return runner.result(); }
     runner.run("Strict release identity, architecture, artifact, size and checksum metadata", [] {

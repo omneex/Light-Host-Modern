@@ -3,7 +3,7 @@
 #include "../../Source/UpdateWindows.h"
 #include "../../Source/UpdateCache.h"
 #include "../../Source/UpdateSignature.h"
-#include "../../Source/UpdateIdentity.h"
+#include "UpdateHelperAuthority.h"
 #include "HostTransport.h"
 #include <winrt/Windows.Data.Json.h>
 #include <chrono>
@@ -155,7 +155,7 @@ public:
                 update::require(!update::trustedUpdateKeys.empty(),"signature_untrusted");
                 update::require(distribution!=update::Distribution::portable||!paths.portableRoot.empty(),"portable_migration_required");
                 update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
-                expectedHelperDigest = trustedHelperDigest(paths);
+                expectedHelperDigest = update::trustedHelperDigest(paths);
                 auto fetch=[&](const wchar_t* name,size_t limit) {
                     std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
                     std::unique_ptr<update::Input> input;
@@ -337,54 +337,6 @@ private:
     { const auto state = ipc::extractString(result, "state"); return state.empty() || state == "validated" || state == "ready" ? fallback : state; }
     void discardPackage()
     { if (!pendingPackage.empty()) DeleteFileW(pendingPackage.c_str()); pendingPackage.clear(); }
-    static std::wstring trustedHelperDigest(const update::UpdatePaths& paths)
-    {
-        update::PinnedUpdateFile helper(paths.helper);
-        const auto digest = helper.sha256();
-        if (paths.distribution == update::Distribution::installed) return digest;
-
-        const auto folder = paths.host.parent_path();
-        const auto inventoryPath = folder / L"payload-manifest.json";
-        update::PinnedUpdateFile inventoryFile(inventoryPath);
-        const auto inventoryDigest = inventoryFile.sha256();
-        const auto inventory = ipc::parseObject(update::readSmallFile(inventoryPath));
-        update::require(inventory.GetNamedNumber(L"formatVersion", 0) == 1
-            && inventory.GetNamedString(L"platform", L"") == L"x64", "helper_identity_mismatch");
-        const auto layoutPath = paths.portableRoot / L"portable-layout.json";
-        update::PinnedUpdateFile layoutFile(layoutPath);
-        const auto layout = ipc::parseObject(update::readSmallFile(layoutPath));
-        update::require(layout.GetNamedNumber(L"formatVersion", 0) == 1, "helper_identity_mismatch");
-        const auto initial = layout.GetNamedObject(L"initial");
-        if (initial.GetNamedString(L"id", L"") == folder.filename().wstring())
-            update::require(update::normalizedDigest(std::wstring(initial.GetNamedString(L"inventoryHash"))) == inventoryDigest,
-                "helper_identity_mismatch");
-        else
-        {
-            const auto manifestPath = folder / L".update-manifest.json", signaturePath = folder / L".update-manifest.sig";
-            update::PinnedUpdateFile manifestFile(manifestPath), signatureFile(signaturePath);
-            const auto body = update::readSmallFile(manifestPath);
-            const auto manifest = ipc::parseObject(body);
-            auto signature = update::readSmallFile(signaturePath, 16384);
-            const auto first = signature.find_first_not_of(" \t\r\n");
-            update::require(first != std::string::npos, "signature_invalid");
-            signature = signature.substr(first, signature.find_last_not_of(" \t\r\n") - first + 1);
-            update::verifyManifestSignature(body, signature,
-                winrt::to_string(manifest.GetNamedString(L"keyId")));
-            update::require(update::normalizedDigest(std::wstring(manifest.GetNamedString(L"portableInventorySha256"))) == inventoryDigest,
-                "helper_identity_mismatch");
-        }
-        bool found = false;
-        for (const auto& value : inventory.GetNamedArray(L"files"))
-        {
-            const auto file = value.GetObject();
-            if (file.GetNamedString(L"path", L"") != L"LightHostModernUpdateHelper.exe") continue;
-            update::require(!found && update::normalizedDigest(std::wstring(file.GetNamedString(L"sha256"))) == digest,
-                "helper_identity_mismatch");
-            found = true;
-        }
-        update::require(found, "helper_identity_mismatch");
-        return digest;
-    }
     static winrt::Windows::Foundation::IAsyncAction verifyActiveHostAsync(const UpdateAuthority& authority)
     {
         auto transport = std::make_shared<ipc::ClientState>();
@@ -395,7 +347,6 @@ private:
     }
     update::Handle startHelper(const UpdateAuthority& authority, const update::Artifact& artifact, bool apply)
     {
-        update::verifyUpdateHost(authority.paths, authority.peer->process.get(), authority.peer->created);
         std::vector<std::wstring> arguments{L"--mode", apply ? L"apply" : L"validate-signed", L"--operation", operation.wstring(),
             L"--package", pendingPackage.wstring(), L"--version", artifact.version, L"--size", std::to_wstring(artifact.bytes),
             L"--sha256", artifact.digest, L"--distribution", artifact.distribution == update::Distribution::portable ? L"portable" : L"installed"};
@@ -405,7 +356,8 @@ private:
                 L"--events", eventBase});
         const auto& profile = RuntimeProfile::current();
         if (profile.test) arguments.insert(arguments.end(), {L"--test-profile", profile.name, L"--profile-root", profile.directory.parent_path().wstring()});
-        return update::launchVerifiedUpdateHelper(authority.paths, authority.helperDigest, operation, apply, arguments);
+        return update::launchVerifiedUpdateHelper(authority.paths, authority.peer->process.get(),
+            authority.peer->created, authority.helperDigest, operation, apply, arguments);
     }
 };
 }

@@ -86,9 +86,10 @@ inline PinnedUpdateFile pinVerifiedUpdateHelper(const std::filesystem::path& pat
     return helper;
 }
 
-inline Handle launchVerifiedUpdateHelper(const UpdatePaths& paths, const std::wstring& expectedDigest,
+inline Handle launchVerifiedUpdateHelper(const UpdatePaths& paths, HANDLE host, uint64_t expectedCreation, const std::wstring& expectedDigest,
     const std::filesystem::path& operation, bool apply, const std::vector<std::wstring>& arguments)
 {
+    verifyUpdateHost(paths, host, expectedCreation);
     auto source = pinVerifiedUpdateHelper(paths.helper, expectedDigest);
     const auto operationDirectories = pinUpdateDirectories(operation);
     const auto executable = apply ? operation / L"LightHostModernUpdateHelper.exe" : paths.helper;
