@@ -74,6 +74,7 @@ jobs:
       id-token: write
     outputs:
       package-id: ${{ steps.upload.outputs.artifact-id }}
+      package-attempt: ${{ steps.finalize.outputs.attempt }}
       signer-subject: ${{ steps.stage.outputs.signer-subject }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -169,6 +170,7 @@ jobs:
           timestamp-digest: SHA256
           file-digest: SHA256
       - name: Finalize signed candidate checksums
+        id: finalize
         shell: powershell
         env:
           MSI: ${{ steps.package.outputs.msi }}
@@ -178,6 +180,7 @@ jobs:
           $signature = Get-AuthenticodeSignature -LiteralPath $env:MSI
           if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw 'Invalid final MSI signature.' }
           ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+          "attempt=$env:GITHUB_RUN_ATTEMPT" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
@@ -206,9 +209,11 @@ jobs:
         env:
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
           SIGNER_SUBJECT: ${{ needs.sign.outputs.signer-subject }}
+          PACKAGE_ATTEMPT: ${{ needs.sign.outputs.package-attempt }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SIGNER_SUBJECT)) { throw 'Expected signer subject is missing.' }
-          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -Smoke
+          if (!$env:PACKAGE_ATTEMPT) { throw 'Signing job did not record the package attempt.' }
+          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -OriginatingRunAttempt $env:PACKAGE_ATTEMPT -Smoke
       - name: Bind verified asset hashes
         id: hashes
         shell: pwsh

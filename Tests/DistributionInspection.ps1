@@ -5,6 +5,7 @@ param(
     [string]$Publisher = 'omneex',
     [string]$SignerThumbprint,
     [string]$SignerSubject,
+    [ValidatePattern('^[1-9][0-9]*$')][string]$OriginatingRunAttempt = $env:GITHUB_RUN_ATTEMPT,
     [switch]$Smoke
 )
 $ErrorActionPreference = 'Stop'
@@ -23,7 +24,8 @@ $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
 Assert-Distribution ($metadata.formatVersion -eq 1 -and $metadata.version -ceq $version -and
     $metadata.sourceSha -ceq $SourceSha -and @($metadata.artifacts).Count -eq 2) 'Invalid release artifact metadata.'
 if ($env:GITHUB_RUN_ID) {
-    Assert-Distribution ($metadata.runId -ceq $env:GITHUB_RUN_ID -and $metadata.runAttempt -ceq $env:GITHUB_RUN_ATTEMPT) 'Metadata belongs to a different GitHub Actions run attempt.'
+    Assert-Distribution ($OriginatingRunAttempt -and $metadata.runId -ceq $env:GITHUB_RUN_ID -and
+        $metadata.runAttempt -ceq $OriginatingRunAttempt) 'Metadata belongs to a different GitHub Actions run attempt.'
 }
 $expectedSums = foreach ($distribution in $names.Keys) {
     $name = $names[$distribution]
@@ -121,7 +123,9 @@ foreach ($file in $runtimePrograms) { Assert-CandidateSignature (Join-Path $msiP
 
 if ($Smoke) {
     . (Join-Path $PSScriptRoot 'DistributionSmoke.ps1')
-    Invoke-DistributionSmoke $launcher $payload (Join-Path $work 'portable-profile')
-    Invoke-DistributionSmoke (Join-Path $msiPayload 'LightHostModern.exe') $msiPayload (Join-Path $work 'msi-profile')
+    # Keep test preference paths comparable to the normal AppData layout.
+    $profileRoot = Join-Path $distributionRepo ('out/smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+    Invoke-DistributionSmoke $launcher $payload (Join-Path $profileRoot 'portable')
+    Invoke-DistributionSmoke (Join-Path $msiPayload 'LightHostModern.exe') $msiPayload (Join-Path $profileRoot 'msi')
 }
 Write-Host 'MSI and portable distributions passed inspection.'
