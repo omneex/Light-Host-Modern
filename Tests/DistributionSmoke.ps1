@@ -77,9 +77,13 @@ function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]
             } else {
                 Assert-Distribution ($snapshot.operating.activeProfile -ceq $expectedProfileId) 'Packaged host did not restore the isolated operating profile.'
             }
-            $null = Send-HostRequest $info.pipe 'quit-host' -Session $session
-            Assert-Distribution ($hostProcess.WaitForExit(15000) -and $uiProcess.WaitForExit(15000) -and
-                $hostProcess.ExitCode -eq 0 -and $uiProcess.ExitCode -eq 0) 'Packaged host and WinUI did not shut down normally.'
+            $quit = Send-HostRequest $info.pipe 'quit-host' -Session $session
+            $hostExited = $hostProcess.WaitForExit(15000)
+            $uiExited = $uiProcess.WaitForExit(15000)
+            $hostCode = if ($hostExited) { $hostProcess.ExitCode } else { 'still running' }
+            $uiCode = if ($uiExited) { $uiProcess.ExitCode } else { 'still running' }
+            Assert-Distribution ($hostExited -and $uiExited -and $hostCode -eq 0 -and $uiCode -eq 0) (
+                "Packaged shutdown failed on pass $pass (host $hostCode, WinUI $uiCode, quit $($quit.status)). See $profileDir")
         } finally {
             # These handles represent only processes started by this run or matched by executable and profile.
             foreach ($process in $uiProcess, $hostProcess, $launch) {
