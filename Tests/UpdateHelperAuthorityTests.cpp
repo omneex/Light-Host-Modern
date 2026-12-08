@@ -156,7 +156,7 @@ SignedReleaseFixture writeSignedReleaseFixture(const fs::path& directory, const 
     const auto& localPackagePath = localDistribution == Distribution::installed ? msiPath : zipPath;
     const std::string metadata = "{"
         "\"tag_name\":\"v2.0.1\","
-        "\"html_url\":\"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.1\","
+        "\"html_url\":\"https://github.com/omneex/Light-Host-Modern/releases/tag/v2.0.1\","
         "\"reportedCurrentVersion\":\"2.0.0\","
         "\"localPackage\":\"" + escapedPath(localPackagePath) + "\","
         "\"chunkDelayMs\":0,"
@@ -184,7 +184,7 @@ void assertPublicOnlyAndRefusedDownload(const std::shared_ptr<lightHostModern::u
 {
     scenarios::require(service->latest.available, (std::string(context) + ": expected public release to be available").c_str());
     scenarios::require(service->latest.version == L"v2.0.1", (std::string(context) + ": unexpected release version").c_str());
-    scenarios::require(service->latest.releaseUrl == L"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.1",
+    scenarios::require(service->latest.releaseUrl == L"https://github.com/omneex/Light-Host-Modern/releases/tag/v2.0.1",
         (std::string(context) + ": unexpected release URL").c_str());
     scenarios::require(service->latest.artifactUrl.empty(), (std::string(context) + ": expected in-app artifact URL to stay cleared").c_str());
     scenarios::require(!service->updatePeer(), (std::string(context) + ": expected update peer to stay null").c_str());
@@ -463,7 +463,18 @@ void testPackagedDiscoveryAndIdentityMismatches(Distribution distribution, wchar
     const auto fixture = writeSignedReleaseFixture(tempDir, signingKey, distribution);
     const auto distOverride = distribution == Distribution::installed ? std::optional<Distribution>(Distribution::installed) : std::nullopt;
 
-    // 1. Canonical packaged layout with valid authority succeeds for in-app update
+    // An ordinary profile can discover the fork release even when a local
+    // fixture supplies matching package metadata and a valid signed manifest.
+    {
+        auto service = std::make_shared<lightHostModern::ui::UpdateService>();
+        auto production = testEnv;
+        production.test = false;
+        service->checkWithEnvironmentAsync(L"2.0.0", pipe, session, peer,
+            {shell, production, fixture.metadataFile, &signingKey.trusted, 1, distOverride}).get();
+        assertPublicOnlyAndRefusedDownload(service, updatesRoot, "Production release is browser-only");
+    }
+
+    // 1. Canonical packaged layout with valid authority succeeds for in-app update in an isolated profile.
     {
         auto service = std::make_shared<lightHostModern::ui::UpdateService>();
         service->checkWithEnvironmentAsync(L"2.0.0", pipe, session, peer,

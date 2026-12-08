@@ -1,5 +1,6 @@
 #pragma once
 #include "../../Source/RuntimeProfile.h"
+#include "../../Source/ProductIdentity.h"
 #include "../../Source/UpdateWindows.h"
 #include "../../Source/UpdateCache.h"
 #include "../../Source/UpdateSignature.h"
@@ -110,7 +111,17 @@ public:
         const bool fixture = !environment.metadataFile.empty()
             || (profile.test && std::filesystem::is_regular_file(testMetadata));
         if (fixture) source = std::make_unique<update::FileInput>(testMetadata);
-        else source = std::make_unique<update::HttpInput>(L"https://api.github.com/repos/heide-oficial/Light-Host-Modern/releases/latest");
+        else if (!profile.test)
+            source = std::make_unique<update::ReleaseMetadataInput>();
+        else
+        {
+            co_await ui;
+            availableAuthority.reset();
+            localFixture.clear();
+            localFixtureDelay = 0;
+            latest = {};
+            co_return;
+        }
         std::string body; std::array<char, 16384> buffer{};
         for (;;)
         {
@@ -144,12 +155,13 @@ public:
         candidate.version = json.GetNamedString(L"tag_name", L"");
         candidate.releaseUrl = json.GetNamedString(L"html_url", L"");
         const auto releaseVersion = update::parseVersion(candidate.version), current = update::parseVersion(currentVersion);
-        const auto releaseBase = std::wstring(L"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/");
-        candidate.available = releaseVersion && current && *releaseVersion > *current
-            && candidate.releaseUrl == releaseBase + candidate.version && !json.GetNamedBoolean(L"draft", false)
-            && !json.GetNamedBoolean(L"prerelease", false);
+        candidate.available = !candidate.version.empty() && candidate.version.front() == L'v'
+            && releaseVersion && current && *releaseVersion > *current
+            && candidate.releaseUrl == identity::releaseTagUrl + candidate.version
+            && !json.GetNamedBoolean(L"draft", !fixture) && !json.GetNamedBoolean(L"prerelease", !fixture);
         std::shared_ptr<UpdateAuthority> authority;
-        if (candidate.available)
+        // Signed in-app replacement remains available only to isolated local fixtures.
+        if (candidate.available && profile.test && fixture && !fixtureSource.empty())
         {
             try
             {
@@ -185,11 +197,9 @@ public:
                     update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
                     auto expectedHelperDigest = update::trustedHelperDigest(paths);
                     auto fetch=[&](const wchar_t* name,size_t limit) {
-                        std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
-                        std::unique_ptr<update::Input> input;
-                        if(fixture){update::require(!fixtureSource.empty(),"metadata_invalid");input=std::make_unique<update::FileInput>(fixtureSource.parent_path()/name);}
-                        else input=std::make_unique<update::HttpInput>(base+name);
-                        std::array<char,16384> chunk{};while(auto count=input->read(chunk.data(),chunk.size())) {
+                        std::string data;
+                        update::FileInput input(fixtureSource.parent_path()/name);
+                        std::array<char,16384> chunk{};while(auto count=input.read(chunk.data(),chunk.size())) {
                             update::require(count<=limit-data.size(),"metadata_invalid");data.append(chunk.data(),count);
                         }return data;
                     };
@@ -255,9 +265,9 @@ public:
             update::require(!release.signedManifest.empty()&&!release.signature.empty(),"signature_untrusted");
             {update::FileOutput file(operation/L"update-manifest.json");file.write(release.signedManifest.data(),release.signedManifest.size());file.flush();}
             {update::FileOutput file(operation/L"update-manifest.sig");file.write(release.signature.data(),release.signature.size());file.flush();}
-            std::unique_ptr<update::Input> injected;
-            if (!fixture.empty()) injected = std::make_unique<FixtureInput>(fixture, fixtureDelay);
-            pendingPackage = update::download(release.artifact, operation, cancelled, progress, injected.get());
+            update::require(profile.test && !fixture.empty(), "process_mismatch");
+            FixtureInput injected(fixture, fixtureDelay);
+            pendingPackage = update::download(injected, release.artifact, operation, cancelled, progress);
             update::checkCancelled(cancelled);
             co_await verifyActiveHostAsync(*authority);
             const auto process = startHelper(*authority, release.artifact, false);

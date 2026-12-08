@@ -53,7 +53,7 @@ function Last-Notification {
     $value.ToString()
 }
 function Set-Release([string]$Version) {
-    $body=@{tag_name=$Version;html_url="https://github.com/heide-oficial/Light-Host-Modern/releases/tag/$Version";draft=$false;prerelease=$false}
+    $body=@{tag_name=$Version;html_url="https://github.com/omneex/Light-Host-Modern/releases/tag/$Version";draft=$false;prerelease=$false}
     [IO.File]::WriteAllText($fixture,($body|ConvertTo-Json -Compress),$utf8)
 }
 function Read-Capture {

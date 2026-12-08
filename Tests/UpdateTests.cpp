@@ -213,14 +213,14 @@ int main(int argc, char** argv)
         const auto parent = directory(); const auto unrelated = parent / L"unrelated.partial";
         { FileOutput file(unrelated); file.write("keep", 4); file.flush(); }
         Bytes broken(bytes); broken.failAt = 1000;
-        expect("network_failed", [&] { download(artifact, parent, cancel, {}, &broken); });
+        expect("network_failed", [&] { download(broken, artifact, parent, cancel); });
         scenarios::require(!std::filesystem::exists(parent / (artifact.name + L".partial")) && std::filesystem::file_size(unrelated) == 4, "Partial cleanup crossed operation ownership");
         Bytes cancelled(bytes);
-        expect("cancelled", [&] { download(artifact, parent, cancel, [&](Progress p) { if (p.received) cancel = true; }, &cancelled); });
+        expect("cancelled", [&] { download(cancelled, artifact, parent, cancel, [&](Progress p) { if (p.received) cancel = true; }); });
         scenarios::require(!std::filesystem::exists(parent / artifact.name) && !std::filesystem::exists(parent / (artifact.name + L".partial")), "Cancelled package was retained");
-        cancel = false; Bytes valid(bytes); const auto result = download(artifact, parent, cancel, {}, &valid);
+        cancel = false; Bytes valid(bytes); const auto result = download(valid, artifact, parent, cancel);
         scenarios::require(fileDigest(result) == normalizedDigest(artifact.digest), "Flushed package mismatch");
-        Bytes duplicate(bytes); expect("operation_conflict", [&] { download(artifact, parent, cancel, {}, &duplicate); });
+        Bytes duplicate(bytes); expect("operation_conflict", [&] { download(duplicate, artifact, parent, cancel); });
         scenarios::require(fileDigest(result) == normalizedDigest(artifact.digest), "Conflict removed existing package");
     });
     runner.run("Storage failures and cancellation after the final byte prevent flush", [] {

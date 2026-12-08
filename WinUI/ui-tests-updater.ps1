@@ -25,7 +25,7 @@ if ($sourceInfo.Length -ne $portableArtifact.size -or $sourceDigest -cne $portab
 function Write-Fixture([bool] $CorruptDigest = $false) {
     $digest = if ($CorruptDigest) { 'sha256:' + ('0' * 64) } else { $sourceDigest }
     [ordered]@{
-        tag_name = "v$packageVersion"; html_url = "https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v$packageVersion"
+        tag_name = "v$packageVersion"; html_url = "https://github.com/omneex/Light-Host-Modern/releases/tag/v$packageVersion"
         reportedCurrentVersion = '0.0.0'; localPackage = $sourceZip; chunkDelayMs = 20
         assets = @(@{ name = $portableName; size = $sourceInfo.Length; digest = $digest
             browser_download_url = "https://github.com/heide-oficial/Light-Host-Modern/releases/download/v$packageVersion/$portableName" })
