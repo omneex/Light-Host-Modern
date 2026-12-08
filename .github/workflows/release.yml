@@ -75,6 +75,8 @@ jobs:
     outputs:
       package-id: ${{ steps.upload.outputs.artifact-id }}
       package-attempt: ${{ steps.finalize.outputs.attempt }}
+      signed-inventory-id: ${{ steps.upload-inventory.outputs.artifact-id }}
+      signed-inventory-hash: ${{ steps.package.outputs.inventory-hash }}
       signer-subject: ${{ steps.stage.outputs.signer-subject }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,6 +156,9 @@ jobs:
               throw "Non-signing input changed: $path"
             }
           }
+          ./Utilities/Distribution.ps1 -Mode RecordStage -Stage out/handoff/stage -OutputDirectory out/signed-inventory -SourceSha $env:SOURCE_SHA
+          $hash = (Get-FileHash -LiteralPath out/signed-inventory/stage-inventory.json -Algorithm SHA256).Hash
+          "inventory-hash=$hash" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           ./Utilities/Distribution.ps1 -Mode Build -Stage out/handoff/stage -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
           $msi = (Resolve-Path -LiteralPath "out/packages/LightHostModern-$env:VERSION-Setup.msi").Path
           "msi=$msi" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -187,6 +192,12 @@ jobs:
           name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/packages/
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-inventory
+        with:
+          name: signed-runtime-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/signed-inventory/
+          if-no-files-found: error
 
   verify:
     name: Verify signed packages and run packaged smoke tests
@@ -204,16 +215,23 @@ jobs:
         with:
           artifact-ids: ${{ needs.sign.outputs.package-id }}
           path: out/packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signed-inventory-id }}
+          path: out/signed-inventory
       - name: Inspect and launch artifacts from the signing job
         shell: powershell
         env:
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
           SIGNER_SUBJECT: ${{ needs.sign.outputs.signer-subject }}
           PACKAGE_ATTEMPT: ${{ needs.sign.outputs.package-attempt }}
+          SIGNED_INVENTORY_HASH: ${{ needs.sign.outputs.signed-inventory-hash }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SIGNER_SUBJECT)) { throw 'Expected signer subject is missing.' }
           if (!$env:PACKAGE_ATTEMPT) { throw 'Signing job did not record the package attempt.' }
-          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -OriginatingRunAttempt $env:PACKAGE_ATTEMPT -Smoke
+          $inventory = 'out/signed-inventory/stage-inventory.json'
+          if ((Get-FileHash -LiteralPath $inventory -Algorithm SHA256).Hash -cne $env:SIGNED_INVENTORY_HASH) { throw 'The signed runtime inventory digest does not match the signing job.' }
+          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -OriginatingRunAttempt $env:PACKAGE_ATTEMPT -StageInventory $inventory -Smoke
       - name: Bind verified asset hashes
         id: hashes
         shell: pwsh

@@ -48,18 +48,18 @@ $sha = git rev-parse HEAD
 ./Utilities/Distribution.ps1 -Mode VerifyStage -Stage $stage -OutputDirectory out/candidate -SourceSha $sha
 ./Utilities/Distribution.ps1 -Mode Build -Stage $stage -OutputDirectory out/packages -SourceSha $sha
 ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $sha
-./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $sha -Smoke
+./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $sha -Stage $stage -Smoke
 ```
 
 The stage contains the native executables, self-contained WinUI shell, required runtime files, and licensing notices. Launch `out/stage/LightHostModern.exe` locally. Use `--safe-mode` for recovery. Automated smoke checks use an isolated profile.
 
-The two package files are `LightHostModern-X.Y.Z-Setup.msi` and `LightHostModern-vX.Y.Z-Portable.zip`. The output also includes `SHA256SUMS.txt` and `release-artifacts.json`. The installer establishes the new x64 per-machine omneex upgrade family. The portable ZIP extracts to a user-writable directory. Close the shell and host before replacing a portable. Extract the new contents into a fresh directory, launch them with the same Windows user, and retain the old directory until the replacement is verified.
+The two package files are `LightHostModern-X.Y.Z-Setup.msi` and `LightHostModern-vX.Y.Z-Portable.zip`. The output also includes `SHA256SUMS.txt` and `release-artifacts.json`. The installer establishes the new x64 per-machine omneex upgrade family. Both distributions contain the same runtime files. Extract the portable ZIP into a user-writable directory and launch the root `LightHostModern.exe`. Close the shell and host before replacing a portable. Extract the new contents into a fresh directory, launch them with the same Windows user, and retain the old directory until the replacement is verified.
 
 **Windows build and package** runs these commands on pull requests and main. Pull requests touching installer or packaging files also rebuild with an alternate version and run the two-version MSI lifecycle suite. Download the unsigned artifacts using the original version and tested commit in the artifact name. On failure, fetch the corresponding diagnostic artifact for CTest, MSBuild, WiX, and MSI logs.
 
 ## GitHub Actions and releases
 
-The [signed release workflow](../.github/workflows/release.yml) accepts only stable tags that equal `v` plus `VERSION` and resolve to a commit on the default branch. It builds and tests that commit once, passes the stage plus its inventory and SHA-256 digest to a protected signing job, signs the exact first-party PE inventory, and packages the signed stage. It signs the final MSI before generating the checksums. A separate job downloads, validates, and smoke-tests the signed candidate. The publishing job uses its exact asset hashes to verify a draft download before publishing.
+The [signed release workflow](../.github/workflows/release.yml) accepts only stable tags that equal `v` plus `VERSION` and resolve to a commit on the default branch. It builds and tests that commit once, passes the stage plus its inventory and SHA-256 digest to a protected signing job, signs the exact first-party PE inventory, and packages the signed stage. It signs the final MSI before generating the checksums. A separate job compares both extracted packages to the signed stage inventory and smoke-tests the candidate. The publishing job uses its exact asset hashes to verify a draft download before publishing.
 
 ### Repository and provider setup
 

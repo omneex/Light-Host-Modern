@@ -103,7 +103,7 @@ jobs:
         if: "!inputs.release"
         env:
           SOURCE_SHA: ${{ github.sha }}
-        run: ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -Smoke
+        run: ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -Stage out/handoff/stage -Smoke
       - name: Detect installer changes in the pull request
         id: installer
         if: github.event_name == 'pull_request' && !inputs.release
@@ -145,7 +145,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Alternate WinUI staging failed.' }
             ./Utilities/Distribution.ps1 -Mode Build -Stage $stage -OutputDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
             ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
-            ./Tests/DistributionInspection.ps1 -PackageDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA
+            ./Tests/DistributionInspection.ps1 -PackageDirectory out/lifecycle-packages -SourceSha $env:SOURCE_SHA -Stage $stage
           } finally {
             [IO.File]::WriteAllBytes($versionFile, $versionBytes)
           }
