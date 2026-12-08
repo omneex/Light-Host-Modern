@@ -527,7 +527,7 @@ target_link_libraries(LightHostModern
         juce::juce_recommended_warning_flags)
 
 install(TARGETS LightHostModern LightHostModernScanner LightHostModernWorker
-    LightHostModernUpdateHelper LightHostModernLauncher
+    LightHostModernUpdateHelper
     RUNTIME DESTINATION . COMPONENT Runtime CONFIGURATIONS Release)
 install(FILES license DESTINATION . RENAME LICENSE COMPONENT Runtime)
 install(FILES THIRD-PARTY-NOTICES.txt DESTINATION . COMPONENT Runtime)

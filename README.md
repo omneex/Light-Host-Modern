@@ -8,7 +8,7 @@
 
 LightHostModern is a native Windows audio plugin host for running VST3 and optional VST2 effects outside a DAW. It combines a JUCE-based realtime host with a dedicated WinUI 3 interface. Use **List** for a serial plugin chain or **Chain** for visual routing through plugins, mixers and parallel paths, save your setups as profiles, and keep processing active from the notification area.
 
-See the [2.0.0 release notes](docs/release-2.0.0-notes.md) for what's new and how to migrate from 1.x.
+See the [original project's 2.0.0 release notes](docs/release-2.0.0-notes.md) for its changes.
 
 ## ✨ Features
 
@@ -33,7 +33,7 @@ See the [2.0.0 release notes](docs/release-2.0.0-notes.md) for what's new and ho
 - Provides compact and expanded layouts, Windows materials, high-contrast support, icon variants, English and Brazilian Portuguese. Performance mode reduces decorative work while retaining audio and status information.
 - Runs from the notification area with close-to-tray, current-user startup, and Quick Access menus for plugin editors, instance actions, installed plugins and performance.
 - Separates action, warning/error, in-app update and Windows update notifications, with an independent hover-help preference. Update checks and Windows notifications continue while the app is in the tray.
-- Includes safe mode, confirmed reset actions, failed-plugin quarantine recovery, an MSI installer and a portable distribution with a stable launcher and versioned payloads.
+- Includes safe mode, confirmed reset actions, failed-plugin quarantine recovery, an x64 MSI installer and a portable ZIP.
 
 ## 🎬 Showcase
 
