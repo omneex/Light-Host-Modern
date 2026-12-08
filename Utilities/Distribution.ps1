@@ -4,6 +4,7 @@ param(
     [string]$Stage,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceSha,
+    [ValidateSet('signed', 'unsigned')][string]$SigningStatus = 'unsigned',
     [ValidatePattern('^[A-Za-z0-9 .,_-]+$')][string]$Publisher = 'omneex'
 )
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,7 @@ $output = Resolve-DistributionOutput $OutputDirectory
 $names = Get-DistributionNames $version
 $msi = Join-Path $output $names.installed
 $zip = Join-Path $output $names.portable
+$SigningStatus = $SigningStatus.ToLowerInvariant()
 if ($Mode -ne 'Finalize') {
     Assert-Distribution (![string]::IsNullOrWhiteSpace($Stage)) 'Provide the staged runtime directory with -Stage.'
     $stageRoot = Resolve-DistributionOutput $Stage
@@ -54,10 +56,13 @@ switch ($Mode) {
         $licenseText = $licenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
         $licenseRtfText = '{\rtf1\ansi{\fonttbl{\f0 Segoe UI;}}\fs19 ' + ($licenseText -replace '\r?\n', '\par ') + '}'
         [IO.File]::WriteAllText($licenseRtf, $licenseRtfText, [Text.Encoding]::ASCII)
+        $signingNoticePath = Join-Path $work $distributionSigningNotice
+        [IO.File]::WriteAllLines($signingNoticePath, [string[]]@(Get-DistributionSigningNotice $SigningStatus), [Text.Encoding]::ASCII)
 
         $project = Join-Path $distributionRepo 'Installer/LightHostModern.wixproj'
         $buildArgs = @($project, '-restore', '-t:Build', '-p:Configuration=Release', '-p:Platform=x64',
             "-p:RuntimePayload=$stageRoot", "-p:Publisher=$Publisher", "-p:LicenseRtf=$licenseRtf", "-p:ProductVersion=$version", "-p:ProductCode=$productCode",
+            "-p:SigningNotice=$signingNoticePath",
             "-p:OutputPath=$(Join-Path $work 'msi')", "-p:BaseIntermediateOutputPath=$(Join-Path $work 'obj')/",
             "-bl:$(Join-Path $work 'wix.binlog')")
         & msbuild.exe @buildArgs
@@ -65,6 +70,10 @@ switch ($Mode) {
         Copy-Item -LiteralPath (Join-Path $work "msi/$($names.installed)") -Destination $msi
 
         [IO.Compression.ZipFile]::CreateFromDirectory($stageRoot, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+        $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Update)
+        try {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $signingNoticePath, $distributionSigningNotice)
+        } finally { $archive.Dispose() }
     }
     'Finalize' {
         $artifacts = foreach ($distribution in $names.Keys) {
@@ -76,7 +85,9 @@ switch ($Mode) {
             }
         }
         $metadataPath = Join-Path $output 'release-artifacts.json'
-        $metadata = [ordered]@{ formatVersion = 1; sourceSha = $SourceSha; version = $version; artifacts = @($artifacts) }
+        $metadata = [ordered]@{
+            formatVersion = 1; sourceSha = $SourceSha; version = $version; signingStatus = $SigningStatus; artifacts = @($artifacts)
+        }
         if ($env:GITHUB_RUN_ID) {
             $metadata['runId'] = $env:GITHUB_RUN_ID
             $metadata['runAttempt'] = $env:GITHUB_RUN_ATTEMPT

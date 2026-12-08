@@ -31,16 +31,32 @@ $local = Get-ReleaseAssetHashes $Directory $names
 foreach ($name in $names) {
     if ($local[$name] -cne $expected[$name]) { throw "Verified candidate hash mismatch for $name." }
 }
+$metadata = Get-Content -LiteralPath (Join-Path $Directory 'release-artifacts.json') -Raw | ConvertFrom-Json
+if ($env:SIGNING_STATUS -cnotin @('signed', 'unsigned') -or $metadata.signingStatus -cne $env:SIGNING_STATUS) {
+    throw 'Release metadata does not match the verified signing status.'
+}
+$signingNote = if ($env:SIGNING_STATUS -ceq 'signed') {
+    'Windows code signing: Signed. The MSI installer and first-party binaries have timestamped Authenticode signatures.'
+} else {
+    'Windows code signing: Unsigned. The MSI installer and first-party binaries have no Authenticode signature.'
+}
 $marker = 'Candidate: {0}/actions/runs/{1} source {2} tag-object {3} metadata {4}' -f $env:GH_REPO, $env:GITHUB_RUN_ID, $env:SOURCE_SHA, $env:TAG_SHA, $local['release-artifacts.json']
 Assert-RemoteTag
 $releases = @(Get-ExistingRelease)
 if (!$releases.Count) {
-    Invoke-ReleaseGitHub @('release','create',$env:RELEASE_TAG,'--draft','--verify-tag','--generate-notes','--title',$env:RELEASE_TAG,'--notes',$marker)
+    $notes = Join-Path $env:RUNNER_TEMP ('release-notes-' + [guid]::NewGuid() + '.md')
+    Set-Content -LiteralPath $notes -Encoding utf8 -Value @($signingNote, '', $marker)
+    try {
+        Invoke-ReleaseGitHub @('release','create',$env:RELEASE_TAG,'--draft','--verify-tag','--generate-notes','--title',$env:RELEASE_TAG,'--notes-file',$notes)
+    } finally {
+        Remove-Item -LiteralPath $notes
+    }
     $releases = @(Get-ExistingRelease)
 }
 if ($releases.Count -ne 1 -or !$releases[0].draft -or
-    ($releases[0].body -split '\r?\n') -cnotcontains $marker) {
-    throw 'An existing release is public or belongs to a different candidate.'
+    ($releases[0].body -split '\r?\n') -cnotcontains $marker -or
+    ($releases[0].body -split '\r?\n') -cnotcontains $signingNote) {
+    throw 'An existing release is public or does not match the candidate and its signing note.'
 }
 
 # Resume only a draft with matching existing bytes. Never overwrite or remove assets.
@@ -70,8 +86,9 @@ foreach ($name in $names) {
 $draftState = Invoke-ReleaseGitHub @('api',"repos/$env:GH_REPO/releases/$($draft.id)") | ConvertFrom-Json
 if (!$draftState.draft -or $draftState.tag_name -cne $env:RELEASE_TAG -or
     ($draftState.body -split '\r?\n') -cnotcontains $marker -or
+    ($draftState.body -split '\r?\n') -cnotcontains $signingNote -or
     @(Compare-Object -ReferenceObject $names -DifferenceObject @($draftState.assets.name) -CaseSensitive).Count) {
-    throw 'Draft state changed or its assets differ from the allowlist.'
+    throw 'Draft state, signing note, or assets changed.'
 }
 # Re-download the entire draft from GitHub after upload, including any resumed assets.
 $finalDownload = Join-Path $download 'final'
@@ -86,7 +103,8 @@ foreach ($name in $names) {
 Assert-RemoteTag
 if ($env:PUBLISH_RELEASE -ceq 'true') {
     $published = Invoke-ReleaseGitHub @('api','--method','PATCH',"repos/$env:GH_REPO/releases/$($draft.id)",'-F','draft=false') | ConvertFrom-Json
-    if ($published.draft -or $published.tag_name -cne $env:RELEASE_TAG) { throw 'GitHub did not publish the verified draft.' }
+    if ($published.draft -or $published.tag_name -cne $env:RELEASE_TAG -or
+        ($published.body -split '\r?\n') -cnotcontains $signingNote) { throw 'GitHub did not publish the verified draft with the expected signing note.' }
     Write-Host $published.html_url
 } else {
     Write-Host "Verified draft left unpublished. $($draft.html_url)"

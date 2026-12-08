@@ -58,6 +58,8 @@ jobs:
           New-Item -ItemType Directory -Path out/logs -Force | Out-Null
       - name: Check PowerShell syntax
         run: ./Tests/CheckPowerShellSyntax.ps1
+      - name: Check release signing configuration selection
+        run: ./Tests/ReleaseSigningConfiguration.ps1
       - name: Restore WinUI dependencies
         run: msbuild WinUI/LightHostModern.WinUI.sln -t:Restore -p:RestorePackagesConfig=true -bl:out/logs/winui-restore.binlog
       - name: Configure native targets

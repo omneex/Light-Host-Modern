@@ -8,6 +8,14 @@ $runtimeDependencies = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll
     "$winUiRuntime/Microsoft.UI.Xaml/Assets/map.html", "$winUiRuntime/Microsoft.UI.Xaml/Assets/NoiseAsset_256X256_PNG.png",
     "$winUiRuntime/msvcp140.dll", "$winUiRuntime/vcruntime140.dll", "$winUiRuntime/vcruntime140_1.dll")
 $msiUpgradeCode = '{DFBCD0E9-84C5-4423-8CEB-628A48AF6A49}'
+$distributionSigningNotice = 'release-signing.txt'
+
+function Get-DistributionSigningNotice([string]$SigningStatus) {
+    if ($SigningStatus -eq 'signed') {
+        return 'The first-party LightHostModern executables and the Windows installer are Authenticode-signed.'
+    }
+    'The first-party LightHostModern executables and the Windows installer are unsigned.'
+}
 
 function Get-DistributionVersion {
     $version = (Get-Content -LiteralPath (Join-Path $distributionRepo 'VERSION') -Raw).TrimEnd("`r", "`n")
@@ -91,7 +99,7 @@ function Assert-DistributionInventory($Expected, $Actual) {
     }
 }
 
-function Get-StageInventory([string]$Root, [string]$Version) {
+function Get-StageInventory([string]$Root, [string]$Version, [switch]$Packaged) {
     $firstParty = $runtimePrograms
     $files = @(Get-DistributionTree $Root)
     foreach ($path in ($firstParty + $runtimeDependencies + @('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'Licenses/JUCE-8.0.13/LICENSE.md', 'Licenses/Microsoft/VC-Runtime-2022/LICENSE.txt'))) {
@@ -109,6 +117,7 @@ function Get-StageInventory([string]$Root, [string]$Version) {
             $winUiFile -match '^Locales/[^/]+\.json$' -or $winUiFile -eq 'RestartAgent.exe'
         )
         $allowed = $path -in ($firstParty + @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt')) -or
+            ($Packaged -and $path -ceq $distributionSigningNotice) -or
             $path -match '^(concrt140|msvcp140(?:_1|_2|_atomic_wait|_codecvt_ids)?|vccorlib140|vcruntime140(?:_1|_threads)?)\.dll$' -or
             $path -match '^Licenses/.+\.(md|txt)$' -or
             ($isWinUIRuntime -and $path -notmatch '/(AppX|obj|Tests|fixtures|test-profiles)/|Fixture|LightHostModern[^/]*Tests')

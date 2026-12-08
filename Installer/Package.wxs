@@ -19,6 +19,9 @@
                         Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
             </File>
           </Component>
+          <Component Id="ReleaseSigningNoticeComponent">
+            <File Id="ReleaseSigningNotice" KeyPath="yes" Source="$(var.SigningNotice)" />
+          </Component>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -27,6 +30,7 @@
 
     <Feature Id="Runtime" Title="LightHostModern">
       <ComponentRef Id="HostExecutableComponent" />
+      <ComponentRef Id="ReleaseSigningNoticeComponent" />
       <ComponentGroupRef Id="RuntimeFiles" />
     </Feature>
   </Package>

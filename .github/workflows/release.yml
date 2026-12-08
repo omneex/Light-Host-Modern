@@ -1,4 +1,4 @@
-﻿name: Signed release
+﻿name: Release
 
 on:
   push:
@@ -63,8 +63,8 @@ jobs:
       release: true
       source: ${{ needs.validate.outputs.commit }}
 
-  sign:
-    name: Sign first-party files and final MSI
+  package:
+    name: Package release with signing when configured
     needs: [validate, build]
     runs-on: windows-2022
     timeout-minutes: 35
@@ -75,8 +75,9 @@ jobs:
     outputs:
       package-id: ${{ steps.upload.outputs.artifact-id }}
       package-attempt: ${{ steps.finalize.outputs.attempt }}
-      signed-inventory-id: ${{ steps.upload-inventory.outputs.artifact-id }}
-      signed-inventory-hash: ${{ steps.package.outputs.inventory-hash }}
+      inventory-id: ${{ steps.upload-inventory.outputs.artifact-id }}
+      inventory-hash: ${{ steps.package.outputs.inventory-hash }}
+      signing-status: ${{ steps.signing.outputs.status }}
       signer-subject: ${{ steps.stage.outputs.signer-subject }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,25 +88,30 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.stage-id }}
           path: out/handoff
-      - name: Verify uploaded stage and signing configuration
+      - name: Select signing mode
+        id: signing
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNER_SUBJECT: ${{ vars.AZURE_SIGNER_SUBJECT }}
+        run: |
+          $status = ./.github/scripts/Get-ReleaseSigningStatus.ps1
+          "status=$status" >> $env:GITHUB_OUTPUT
+          "Selected release signing mode: **$status**" >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify uploaded stage and locate first-party files
         id: stage
         shell: pwsh
         env:
           EXPECTED_INVENTORY: ${{ needs.build.outputs.inventory-hash }}
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
-          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-          SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.status }}
           SIGNER_SUBJECT: ${{ vars.AZURE_SIGNER_SUBJECT }}
         run: |
-          foreach ($name in @('AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','SIGNING_ENDPOINT','SIGNING_ACCOUNT','SIGNING_PROFILE','SIGNER_SUBJECT')) {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Release signing requires environment variable $name." }
-          }
-          if ($env:SIGNING_ENDPOINT -cnotmatch '^https://[a-z0-9.-]+\.codesigning\.azure\.net/?$') { throw 'Use the regional Azure Artifact Signing HTTPS endpoint.' }
-          if ($env:SIGNER_SUBJECT -match '[\r\n]') { throw 'Configure the signer subject on one line.' }
           $inventory = 'out/handoff/inventory/stage-inventory.json'
           if ((Get-FileHash -LiteralPath $inventory).Hash -cne $env:EXPECTED_INVENTORY) { throw 'The stage inventory digest does not match the build job.' }
           ./Utilities/Distribution.ps1 -Mode VerifyStage -Stage out/handoff/stage -OutputDirectory out/handoff/inventory -SourceSha $env:SOURCE_SHA
@@ -116,17 +122,19 @@ jobs:
             (Resolve-Path -LiteralPath (Join-Path 'out/handoff/stage' $file.path)).Path
           }
           "files=$($paths -join ',')" >> $env:GITHUB_OUTPUT
-          "signer-subject=$env:SIGNER_SUBJECT" >> $env:GITHUB_OUTPUT
+          if ($env:SIGNING_STATUS -ceq 'signed') { "signer-subject=$env:SIGNER_SUBJECT" >> $env:GITHUB_OUTPUT }
       - name: Provision Windows tools
         shell: powershell
         run: ./.github/scripts/Initialize-Windows.ps1
       - name: Authenticate to Azure using environment OIDC
+        if: steps.signing.outputs.status == 'signed'
         uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Sign inventoried first-party PEs with RFC 3161 timestamps
+        if: steps.signing.outputs.status == 'signed'
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -138,31 +146,33 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           file-digest: SHA256
-      - name: Verify signed stage and build MSI and portable ZIP
+      - name: Verify release stage and build MSI and portable ZIP
         id: package
         shell: powershell
         env:
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
           VERSION: ${{ needs.validate.outputs.version }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.status }}
           SIGNER_SUBJECT: ${{ steps.stage.outputs.signer-subject }}
         run: |
           $inventory = Get-Content -LiteralPath 'out/handoff/inventory/stage-inventory.json' -Raw | ConvertFrom-Json
           foreach ($file in $inventory.files) {
             $path = Join-Path 'out/handoff/stage' $file.path
-            if ($file.firstParty) {
+            if ($file.firstParty -and $env:SIGNING_STATUS -ceq 'signed') {
               $signature = Get-AuthenticodeSignature -LiteralPath $path
               if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw "Invalid first-party signature: $path" }
             } elseif ((Get-FileHash -LiteralPath $path).Hash -ine $file.sha256) {
-              throw "Non-signing input changed: $path"
+              throw "Unexpected stage input change: $path"
             }
           }
-          ./Utilities/Distribution.ps1 -Mode RecordStage -Stage out/handoff/stage -OutputDirectory out/signed-inventory -SourceSha $env:SOURCE_SHA
-          $hash = (Get-FileHash -LiteralPath out/signed-inventory/stage-inventory.json -Algorithm SHA256).Hash
+          ./Utilities/Distribution.ps1 -Mode RecordStage -Stage out/handoff/stage -OutputDirectory out/release-inventory -SourceSha $env:SOURCE_SHA
+          $hash = (Get-FileHash -LiteralPath out/release-inventory/stage-inventory.json -Algorithm SHA256).Hash
           "inventory-hash=$hash" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
-          ./Utilities/Distribution.ps1 -Mode Build -Stage out/handoff/stage -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+          ./Utilities/Distribution.ps1 -Mode Build -Stage out/handoff/stage -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA -SigningStatus $env:SIGNING_STATUS
           $msi = (Resolve-Path -LiteralPath "out/packages/LightHostModern-$env:VERSION-Setup.msi").Path
           "msi=$msi" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Sign final MSI with RFC 3161 timestamp
+        if: steps.signing.outputs.status == 'signed'
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -174,34 +184,37 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
           file-digest: SHA256
-      - name: Finalize signed candidate checksums
+      - name: Finalize release candidate checksums
         id: finalize
         shell: powershell
         env:
           MSI: ${{ steps.package.outputs.msi }}
+          SIGNING_STATUS: ${{ steps.signing.outputs.status }}
           SIGNER_SUBJECT: ${{ steps.stage.outputs.signer-subject }}
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
         run: |
-          $signature = Get-AuthenticodeSignature -LiteralPath $env:MSI
-          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw 'Invalid final MSI signature.' }
-          ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA
+          if ($env:SIGNING_STATUS -ceq 'signed') {
+            $signature = Get-AuthenticodeSignature -LiteralPath $env:MSI
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) { throw 'Invalid final MSI signature.' }
+          }
+          ./Utilities/Distribution.ps1 -Mode Finalize -OutputDirectory out/packages -SourceSha $env:SOURCE_SHA -SigningStatus $env:SIGNING_STATUS
           "attempt=$env:GITHUB_RUN_ATTEMPT" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
-          name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
+          name: release-${{ steps.signing.outputs.status }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/packages/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-inventory
         with:
-          name: signed-runtime-inventory-${{ github.run_id }}-${{ github.run_attempt }}
-          path: out/signed-inventory/
+          name: release-runtime-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/release-inventory/
           if-no-files-found: error
 
   verify:
-    name: Verify signed packages and run packaged smoke tests
-    needs: [validate, sign]
+    name: Verify release packages and run packaged smoke tests
+    needs: [validate, package]
     runs-on: windows-2022
     timeout-minutes: 25
     outputs:
@@ -213,25 +226,30 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.sign.outputs.package-id }}
+          artifact-ids: ${{ needs.package.outputs.package-id }}
           path: out/packages
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.sign.outputs.signed-inventory-id }}
-          path: out/signed-inventory
-      - name: Inspect and launch artifacts from the signing job
+          artifact-ids: ${{ needs.package.outputs.inventory-id }}
+          path: out/release-inventory
+      - name: Inspect and launch release packages
         shell: powershell
         env:
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
-          SIGNER_SUBJECT: ${{ needs.sign.outputs.signer-subject }}
-          PACKAGE_ATTEMPT: ${{ needs.sign.outputs.package-attempt }}
-          SIGNED_INVENTORY_HASH: ${{ needs.sign.outputs.signed-inventory-hash }}
+          SIGNING_STATUS: ${{ needs.package.outputs.signing-status }}
+          SIGNER_SUBJECT: ${{ needs.package.outputs.signer-subject }}
+          PACKAGE_ATTEMPT: ${{ needs.package.outputs.package-attempt }}
+          INVENTORY_HASH: ${{ needs.package.outputs.inventory-hash }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:SIGNER_SUBJECT)) { throw 'Expected signer subject is missing.' }
-          if (!$env:PACKAGE_ATTEMPT) { throw 'Signing job did not record the package attempt.' }
-          $inventory = 'out/signed-inventory/stage-inventory.json'
-          if ((Get-FileHash -LiteralPath $inventory -Algorithm SHA256).Hash -cne $env:SIGNED_INVENTORY_HASH) { throw 'The signed runtime inventory digest does not match the signing job.' }
-          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -SignerSubject $env:SIGNER_SUBJECT -OriginatingRunAttempt $env:PACKAGE_ATTEMPT -StageInventory $inventory -Smoke
+          if (!$env:PACKAGE_ATTEMPT) { throw 'Packaging job did not record the package attempt.' }
+          $inventory = 'out/release-inventory/stage-inventory.json'
+          if ((Get-FileHash -LiteralPath $inventory -Algorithm SHA256).Hash -cne $env:INVENTORY_HASH) { throw 'The runtime inventory digest does not match the packaging job.' }
+          $signing = @{ SigningStatus = $env:SIGNING_STATUS }
+          if ($env:SIGNING_STATUS -ceq 'signed') {
+            if ([string]::IsNullOrWhiteSpace($env:SIGNER_SUBJECT)) { throw 'Expected signer subject is missing.' }
+            $signing.SignerSubject = $env:SIGNER_SUBJECT
+          }
+          ./Tests/DistributionInspection.ps1 -PackageDirectory out/packages -SourceSha $env:SOURCE_SHA -OriginatingRunAttempt $env:PACKAGE_ATTEMPT -StageInventory $inventory -Smoke @signing
       - name: Bind verified asset hashes
         id: hashes
         shell: pwsh
@@ -240,7 +258,7 @@ jobs:
         run: |
           . ./.github/scripts/ReleaseAssets.ps1
           $metadata = Get-Content -LiteralPath out/packages/release-artifacts.json -Raw | ConvertFrom-Json
-          if ($metadata.runId -cne $env:GITHUB_RUN_ID) { throw 'Signed artifact metadata belongs to a different run.' }
+          if ($metadata.runId -cne $env:GITHUB_RUN_ID) { throw 'Release artifact metadata belongs to a different run.' }
           $names = Get-ReleaseAssetNames $env:VERSION
           $assets = Get-ReleaseAssetHashes 'out/packages' $names | ConvertTo-Json -Compress
           "assets=$assets" >> $env:GITHUB_OUTPUT
@@ -254,7 +272,7 @@ jobs:
 
   publish:
     name: Verify remote draft and publish approved tag
-    needs: [validate, sign, verify]
+    needs: [validate, package, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-publishing
@@ -267,7 +285,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.sign.outputs.package-id }}
+          artifact-ids: ${{ needs.package.outputs.package-id }}
           path: out/packages
       - name: Upload and re-download exact draft assets
         shell: pwsh
@@ -278,6 +296,7 @@ jobs:
           SOURCE_SHA: ${{ needs.validate.outputs.commit }}
           TAG_SHA: ${{ needs.validate.outputs.tag-sha }}
           VERSION: ${{ needs.validate.outputs.version }}
+          SIGNING_STATUS: ${{ needs.package.outputs.signing-status }}
           VERIFIED_HASHES: ${{ needs.verify.outputs.hashes }}
           PUBLISH_RELEASE: ${{ github.event_name == 'push' && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
         run: ./.github/scripts/Publish-Release.ps1 -Directory out/packages

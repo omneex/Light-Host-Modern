@@ -7,11 +7,18 @@ param(
     [string]$Publisher = 'omneex',
     [string]$SignerThumbprint,
     [string]$SignerSubject,
+    [ValidateSet('signed', 'unsigned')][string]$SigningStatus = 'unsigned',
     [ValidatePattern('^[1-9][0-9]*$')][string]$OriginatingRunAttempt = $env:GITHUB_RUN_ATTEMPT,
     [switch]$Smoke
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../Utilities/DistributionCommon.ps1')
+$SigningStatus = $SigningStatus.ToLowerInvariant()
+if ($SigningStatus -eq 'signed') {
+    Assert-Distribution ($SignerThumbprint -or $SignerSubject) 'Provide the expected Authenticode signer for signed packages.'
+} else {
+    Assert-Distribution (!$SignerThumbprint -and !$SignerSubject) 'Specify -SigningStatus signed when providing an expected signer.'
+}
 $root = Resolve-DistributionOutput $PackageDirectory
 $version = Get-DistributionVersion
 $names = Get-DistributionNames $version
@@ -24,7 +31,8 @@ Assert-Distribution ($assets.Count -eq 4) 'Expected four release files.'
 $metadataPath = Join-Path $root 'release-artifacts.json'
 $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
 Assert-Distribution ($metadata.formatVersion -eq 1 -and $metadata.version -ceq $version -and
-    $metadata.sourceSha -ceq $SourceSha -and @($metadata.artifacts).Count -eq 2) 'Invalid release artifact metadata.'
+    $metadata.sourceSha -ceq $SourceSha -and $metadata.signingStatus -ceq $SigningStatus -and
+    @($metadata.artifacts).Count -eq 2) 'Invalid release artifact metadata.'
 if ($env:GITHUB_RUN_ID) {
     Assert-Distribution ($OriginatingRunAttempt -and $metadata.runId -ceq $env:GITHUB_RUN_ID -and
         $metadata.runAttempt -ceq $OriginatingRunAttempt) 'Metadata belongs to a different GitHub Actions run attempt.'
@@ -44,8 +52,11 @@ $actualSums = @(Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS.txt'))
 Assert-Distribution (($expectedSums -join "`n") -ceq ($actualSums -join "`n")) 'SHA256SUMS.txt differs from the actual release files.'
 
 function Assert-CandidateSignature([string]$Path) {
-    if (!$SignerThumbprint -and !$SignerSubject) { return }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($SigningStatus -eq 'unsigned') {
+        Assert-Distribution ($signature.Status -eq 'NotSigned') "Expected an unsigned release file: $Path ($($signature.Status))"
+        return
+    }
     Assert-Distribution ($signature.Status -eq 'Valid' -and $signature.SignatureType -eq 'Authenticode' -and
         $null -ne $signature.TimeStamperCertificate -and
         (!$SignerThumbprint -or $signature.SignerCertificate.Thumbprint -eq $SignerThumbprint) -and
@@ -70,14 +81,18 @@ try {
 } finally { $archive.Dispose() }
 [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $portable)
 Assert-Distribution (!($Stage -and $StageInventory)) 'Choose -Stage or -StageInventory as the expected payload source.'
-$payloadFiles = @(Get-StageInventory $portable $version)
+$noticePath = Join-Path $portable $distributionSigningNotice
+$notice = @(Get-Content -LiteralPath $noticePath)
+Assert-Distribution ($notice.Count -eq 1 -and $notice[0] -ceq (Get-DistributionSigningNotice $SigningStatus)) 'Package signing notice differs from the expected signing status.'
+$payloadFiles = @(Get-StageInventory $portable $version -Packaged)
+$runtimeFiles = @($payloadFiles | Where-Object path -CNE $distributionSigningNotice)
 if ($Stage) {
     $stageFiles = @(Get-StageInventory (Resolve-DistributionOutput $Stage) $version)
-    Assert-DistributionInventory $stageFiles $payloadFiles
+    Assert-DistributionInventory $stageFiles $runtimeFiles
 }
 if ($StageInventory) {
     $record = Read-StageInventory (Resolve-DistributionOutput $StageInventory) $version $SourceSha
-    Assert-DistributionInventory $record.files $payloadFiles
+    Assert-DistributionInventory $record.files $runtimeFiles
 }
 foreach ($file in $runtimePrograms) { Assert-CandidateSignature (Join-Path $portable $file) }
 $licenseRoot = Join-Path $distributionRepo 'ThirdParty/Licenses'

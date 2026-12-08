@@ -5,14 +5,14 @@
     <SuppressIces>ICE03</SuppressIces>
     <OutputName>LightHostModern-$(ProductVersion)-Setup</OutputName>
     <Publisher Condition="'$(Publisher)' == ''">omneex</Publisher>
-    <DefineConstants>ProductVersion=$(ProductVersion);ProductCode=$(ProductCode);Publisher=$(Publisher);LicenseRtf=$(LicenseRtf)</DefineConstants>
+    <DefineConstants>ProductVersion=$(ProductVersion);ProductCode=$(ProductCode);Publisher=$(Publisher);LicenseRtf=$(LicenseRtf);SigningNotice=$(SigningNotice)</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <BindPath Include="$(RuntimePayload)" BindName="Runtime" />
     <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
   </ItemGroup>
   <Target Name="ValidateDistributionInputs" BeforeTargets="Build">
-    <Error Condition="'$(ProductVersion)' == '' Or '$(ProductCode)' == '' Or '$(RuntimePayload)' == '' Or '$(LicenseRtf)' == ''"
+    <Error Condition="'$(ProductVersion)' == '' Or '$(ProductCode)' == '' Or '$(RuntimePayload)' == '' Or '$(LicenseRtf)' == '' Or '$(SigningNotice)' == ''"
            Text="Build the installer through Utilities/Distribution.ps1." />
   </Target>
 </Project>
