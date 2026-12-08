@@ -2,6 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceSha,
+    [string]$Stage,
+    [string]$StageInventory,
     [string]$Publisher = 'omneex',
     [string]$SignerThumbprint,
     [string]$SignerSubject,
@@ -67,47 +69,24 @@ try {
     }
 } finally { $archive.Dispose() }
 [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $portable)
-$layout = Get-Content -LiteralPath (Join-Path $portable 'portable-layout.json') -Raw | ConvertFrom-Json
-$idPattern = '^' + [regex]::Escape($version) + '-[a-f0-9]{24}$'
-Assert-Distribution ($layout.formatVersion -eq 1 -and $layout.launcherVersion -eq 1 -and $layout.initial.id -cmatch $idPattern) 'Unexpected portable layout.'
-$payload = Join-Path $portable ('versions/' + $layout.initial.id)
-$manifestPath = Join-Path $payload 'payload-manifest.json'
-$manifestHash = Get-DistributionHash $manifestPath
-Assert-Distribution ($layout.initial.inventoryHash -ceq $manifestHash -and
-    $layout.initial.id -ceq ($version + '-' + $manifestHash.Substring(0, 24))) 'Portable layout inventory digest is incorrect.'
-$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-Assert-Distribution ($manifest.formatVersion -eq 1 -and $manifest.version -ceq $version -and $manifest.platform -ceq 'x64') 'Portable inventory identity is incorrect.'
-$payloadFiles = @(Get-DistributionTree $payload | Where-Object { $_.path -cne 'payload-manifest.json' })
-Assert-DistributionInventory $manifest.files $payloadFiles
-$releaseInfo = Get-Content -LiteralPath (Join-Path $payload 'release-info.json') -Raw | ConvertFrom-Json
-Assert-Distribution ($releaseInfo.version -ceq $version -and $releaseInfo.platform -ceq 'x64' -and
-    $releaseInfo.sourceSha -ceq $SourceSha -and $releaseInfo.entryPoint -ceq 'LightHostModern.exe' -and
-    $releaseInfo.uiSha256 -ceq (Get-DistributionHash (Join-Path $payload "$winUiRuntime/LightHostModernWinUI.exe"))) 'Invalid packaged release-info.json.'
-$versionsPrefix = 'versions/' + $layout.initial.id + '/'
-foreach ($file in Get-DistributionTree $portable) {
-    if ($file.path.StartsWith($versionsPrefix, [StringComparison]::Ordinal) -or $file.path -cin @('portable-layout.json', 'LightHostModern.exe')) { continue }
-    Assert-Distribution ($file.path -cin @('LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.txt', 'release-info.json') -or
-        $file.path -cmatch '^Licenses/') "Unexpected ZIP entry outside selected payload: $($file.path)"
-    Assert-Distribution ($file.sha256 -ceq ($payloadFiles | Where-Object path -CEQ $file.path).sha256) "ZIP root copy differs from payload: $($file.path)"
+Assert-Distribution (!($Stage -and $StageInventory)) 'Choose -Stage or -StageInventory as the expected payload source.'
+$payloadFiles = @(Get-StageInventory $portable $version)
+if ($Stage) {
+    $stageFiles = @(Get-StageInventory (Resolve-DistributionOutput $Stage) $version)
+    Assert-DistributionInventory $stageFiles $payloadFiles
 }
-$launcher = Join-Path $portable 'LightHostModern.exe'
-Assert-ReleaseExecutable $launcher $version
-Assert-CandidateSignature $launcher
-foreach ($file in $runtimePrograms) {
-    $path = Join-Path $payload $file
-    Assert-ReleaseExecutable $path $version
-    Assert-CandidateSignature $path
+if ($StageInventory) {
+    $record = Read-StageInventory (Resolve-DistributionOutput $StageInventory) $version $SourceSha
+    Assert-DistributionInventory $record.files $payloadFiles
 }
-foreach ($file in ($runtimeDependencies + @('LICENSE', 'THIRD-PARTY-NOTICES.txt'))) {
-    Assert-Distribution ($payloadFiles.path -contains $file) "Required package dependency or notice is missing: $file"
-}
+foreach ($file in $runtimePrograms) { Assert-CandidateSignature (Join-Path $portable $file) }
 $licenseRoot = Join-Path $distributionRepo 'ThirdParty/Licenses'
 foreach ($license in Get-DistributionTree $licenseRoot) {
     $included = $payloadFiles | Where-Object path -CEQ ('Licenses/' + $license.path)
     Assert-Distribution ($included.sha256 -ceq $license.sha256) "Incorrect or missing third-party license: $($license.path)"
 }
-Assert-Distribution ((Get-DistributionHash (Join-Path $payload 'LICENSE')) -ceq (Get-DistributionHash (Join-Path $distributionRepo 'license')) -and
-    (Get-DistributionHash (Join-Path $payload 'THIRD-PARTY-NOTICES.txt')) -ceq (Get-DistributionHash (Join-Path $distributionRepo 'THIRD-PARTY-NOTICES.txt'))) 'Incorrect GPL or third-party notices.'
+Assert-Distribution ((Get-DistributionHash (Join-Path $portable 'LICENSE')) -ceq (Get-DistributionHash (Join-Path $distributionRepo 'license')) -and
+    (Get-DistributionHash (Join-Path $portable 'THIRD-PARTY-NOTICES.txt')) -ceq (Get-DistributionHash (Join-Path $distributionRepo 'THIRD-PARTY-NOTICES.txt'))) 'Incorrect GPL or third-party notices.'
 
 $msiPath = Join-Path $root $names.installed
 Assert-CandidateSignature $msiPath
@@ -125,7 +104,7 @@ if ($Smoke) {
     . (Join-Path $PSScriptRoot 'DistributionSmoke.ps1')
     # Keep test preference paths comparable to the normal AppData layout.
     $profileRoot = Join-Path $distributionRepo ('out/smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
-    Invoke-DistributionSmoke $launcher $payload (Join-Path $profileRoot 'portable')
-    Invoke-DistributionSmoke (Join-Path $msiPayload 'LightHostModern.exe') $msiPayload (Join-Path $profileRoot 'msi')
+    Invoke-DistributionSmoke $portable (Join-Path $profileRoot 'portable')
+    Invoke-DistributionSmoke $msiPayload (Join-Path $profileRoot 'msi')
 }
 Write-Host 'MSI and portable distributions passed inspection.'

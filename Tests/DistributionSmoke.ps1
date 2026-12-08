@@ -1,6 +1,6 @@
 . (Join-Path $PSScriptRoot 'HostProtocol.ps1')
 
-function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]$ProfileRoot) {
+function Invoke-DistributionSmoke([string]$Runtime, [string]$ProfileRoot) {
     $expectedHost = Join-Path $Runtime 'LightHostModern.exe'
     $expectedUi = Join-Path $Runtime "$winUiRuntime/LightHostModernWinUI.exe"
     $profile = 'distribution-' + [guid]::NewGuid().ToString('N')
@@ -8,38 +8,30 @@ function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]
     New-Item -ItemType Directory -Path $ProfileRoot -Force | Out-Null
     $stateFile = Join-Path $profileDir 'profile.json'
     $sessionFile = Join-Path $profileDir 'LightHostModern.settings.session.json'
-    $portableLaunch = $LaunchExe -ine $expectedHost
     $expectedProfile = 'Package smoke ' + $profile
     $expectedProfileId = $null
 
     # Start twice with one isolated profile to prove the packaged host saves and restores its session.
     foreach ($pass in 1, 2) {
         if ($pass -eq 2) { Remove-Item -LiteralPath $stateFile }
-        $launch = Start-Process -FilePath $LaunchExe -WorkingDirectory (Split-Path $LaunchExe -Parent) -ArgumentList @(
+        $hostProcess = Start-Process -FilePath $expectedHost -WorkingDirectory $Runtime -ArgumentList @(
             "--test-profile=$profile", ('--profile-root="' + $ProfileRoot + '"'), '--no-audio', '--show-ui') -WindowStyle Hidden -PassThru
-        $hostProcess = $null
         $uiProcess = $null
         $info = $null
         $session = ''
         try {
-            $null = $launch.Handle
+            $null = $hostProcess.Handle
             $deadline = [DateTime]::UtcNow.AddSeconds(60)
             do {
-                if ($launch.HasExited -and (!$portableLaunch -or $launch.ExitCode -ne 0)) {
-                    throw "Package entry point exited with $($launch.ExitCode) before startup."
+                if ($hostProcess.HasExited) {
+                    throw "Packaged host exited with $($hostProcess.ExitCode) before startup."
                 }
-                if (!$hostProcess -and (Test-Path -LiteralPath $stateFile)) {
+                if (!$info -and (Test-Path -LiteralPath $stateFile)) {
                     try { $info = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { continue }
-                    if ($info.profile -ceq $profile -and $info.pid -gt 0 -and
-                        $info.pipe -like '\\.\pipe\LightHostModern-profile-*' -and $info.audioInitiallySuspended -eq $true) {
-                        $processInfo = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$info.pid)
-                        if ($processInfo.ExecutablePath -ieq $expectedHost -and $processInfo.CommandLine.Contains("--test-profile=$profile")) {
-                            $hostProcess = Get-Process -Id $info.pid
-                            $null = $hostProcess.Handle
-                        }
-                    }
+                    Assert-Distribution ($info.profile -ceq $profile -and $info.pid -eq $hostProcess.Id -and
+                        $info.pipe -like '\\.\pipe\LightHostModern-profile-*' -and $info.audioInitiallySuspended -eq $true) 'Packaged host reported an unexpected process or profile.'
                 }
-                if ($hostProcess -and !$uiProcess) {
+                if ($info -and !$uiProcess) {
                     $uiInfo = Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $hostProcess.Id) |
                         Where-Object { $_.ExecutablePath -ieq $expectedUi -and $_.CommandLine.Contains("--test-profile=$profile") }
                     if ($uiInfo) {
@@ -60,9 +52,6 @@ function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]
             $session = $snapshot.hostSession
             Assert-Distribution ($session -and $snapshot.status -eq 'online' -and $snapshot.hostPid -eq $hostProcess.Id -and
                 $snapshot.hostExecutable -ieq $expectedHost -and $snapshot.diagnostics.recoveryState -eq 'suspended') 'Packaged host IPC did not match the isolated host process.'
-            if ($portableLaunch) {
-                Assert-Distribution ($launch.WaitForExit(15000) -and $launch.ExitCode -eq 0) 'Portable launcher did not confirm startup.'
-            }
             if ($pass -eq 1) {
                 $request = @{ action = 'create'; name = $expectedProfile; includeAudio = $false
                     profileId = $snapshot.operating.activeProfile; generation = $snapshot.operating.generation; revision = [string]$snapshot.chainVersion }
@@ -86,7 +75,7 @@ function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]
                 "Packaged shutdown failed on pass $pass (host $hostCode, WinUI $uiCode, quit $($quit.status)). See $profileDir")
         } finally {
             # These handles represent only processes started by this run or matched by executable and profile.
-            foreach ($process in $uiProcess, $hostProcess, $launch) {
+            foreach ($process in $uiProcess, $hostProcess) {
                 if ($process) {
                     try {
                         if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
@@ -95,5 +84,5 @@ function Invoke-DistributionSmoke([string]$LaunchExe, [string]$Runtime, [string]
             }
         }
     }
-    Write-Host "Packaged application launched and restored its isolated session: $LaunchExe"
+    Write-Host "Packaged application launched and restored its isolated session: $expectedHost"
 }

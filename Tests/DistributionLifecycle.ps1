@@ -86,7 +86,7 @@ try {
     $null = Invoke-LifecycleStep 'install-current' @('/i', ('"' + $current.path + '"'))
     Assert-Installed $current
     $currentFiles = @(Get-DistributionTree $installRoot)
-    Invoke-DistributionSmoke (Join-Path $installRoot 'LightHostModern.exe') $installRoot (Join-Path $output 'installed-profile')
+    Invoke-DistributionSmoke $installRoot (Join-Path $output 'installed-profile')
     $target = Join-Path $installRoot 'LightHostModernScanner.exe'
     $saved = Join-Path $output 'removed-scanner.exe'
     Move-Item -LiteralPath $target -Destination $saved

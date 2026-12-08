@@ -2,7 +2,6 @@ $distributionRepo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $winUiRuntime = 'WinUI/x64/Release/LightHostModern.WinUI'
 $runtimePrograms = @('LightHostModern.exe', 'LightHostModernScanner.exe', 'LightHostModernWorker.exe',
     'LightHostModernUpdateHelper.exe', "$winUiRuntime/LightHostModernWinUI.exe")
-$portableLauncher = 'LightHostModernLauncher.exe'
 $runtimeDependencies = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
     "$winUiRuntime/Microsoft.WindowsAppRuntime.dll", "$winUiRuntime/Microsoft.UI.Xaml.dll",
     "$winUiRuntime/MainWindow.xbf", "$winUiRuntime/SettingsPageView.xbf", "$winUiRuntime/resources.pri",
@@ -93,7 +92,7 @@ function Assert-DistributionInventory($Expected, $Actual) {
 }
 
 function Get-StageInventory([string]$Root, [string]$Version) {
-    $firstParty = $runtimePrograms + $portableLauncher
+    $firstParty = $runtimePrograms
     $files = @(Get-DistributionTree $Root)
     foreach ($path in ($firstParty + $runtimeDependencies + @('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'Licenses/JUCE-8.0.13/LICENSE.md', 'Licenses/Microsoft/VC-Runtime-2022/LICENSE.txt'))) {
         Assert-Distribution ($files.path -contains $path) "Stage is missing $path"
@@ -118,6 +117,13 @@ function Get-StageInventory([string]$Root, [string]$Version) {
         if ($file.firstParty) { Assert-ReleaseExecutable (Join-Path $Root $path) $Version }
     }
     $files
+}
+
+function Read-StageInventory([string]$Path, [string]$Version, [string]$SourceSha) {
+    $record = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    Assert-Distribution ($record.formatVersion -eq 1 -and $record.sourceSha -ceq $SourceSha -and
+        $record.version -ceq $Version -and $record.architecture -ceq 'x64' -and @($record.files).Count -gt 0) 'Transferred stage identity is incorrect.'
+    $record
 }
 
 function Get-MsiRows($Database, [string]$Query, [int]$Column = 1) {
