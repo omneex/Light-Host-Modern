@@ -242,6 +242,7 @@ struct IsolatedPluginSession::Impl
     CpuUsageSampler cpuSampler;
     std::atomic<double> cpuPercent{-1};
     Proxy* proxy = nullptr; // message thread only
+    uint64_t acknowledgedStateRevision = 0; // message thread only
     std::thread thread;
 };
 
@@ -305,7 +306,10 @@ public:
     {
         if (!current || !current->configured.load()) return false;
         const auto revision = owner->observedStateRevision();
-        if (revision != lastStateRevision) { lastStateRevision = revision; updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true)); }
+        if (revision > juce::jmax(lastStateRevision, owner->acknowledgedStateRevision)) {
+            lastStateRevision = revision;
+            updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true));
+        }
         const int reported = worker::read(current->mapping.header().latency);
         if (reported != pluginLatency) {
             try {
@@ -318,7 +322,9 @@ public:
         }
         const bool first = !current->ready.exchange(true); return first;
     }
-    bool needsPoll() const { return current && current->configured.load() && (!current->ready.load() || worker::read(current->mapping.header().latency) != pluginLatency || lastStateRevision != owner->observedStateRevision()); }
+    bool needsPoll() const { return current && current->configured.load() && (!current->ready.load()
+        || worker::read(current->mapping.header().latency) != pluginLatency
+        || owner->observedStateRevision() > juce::jmax(lastStateRevision, owner->acknowledgedStateRevision)); }
     void processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) override
     {
         if (!current) { audio.clear(); midi.clear(); return; }
@@ -408,6 +414,8 @@ uint64_t IsolatedPluginSession::requestCapture(size_t budget) { const std::lock_
 bool IsolatedPluginSession::captureFinished(uint64_t ticket) const { const std::lock_guard<std::mutex> lock(impl->mutex); return impl->finishedCapture >= ticket || impl->failed.load(); }
 IsolatedPluginSession::CaptureResult IsolatedPluginSession::captureResult() const { const std::lock_guard<std::mutex> lock(impl->mutex); return impl->captured; }
 uint64_t IsolatedPluginSession::stateRevision() const { return impl->observedStateRevision(); }
+bool IsolatedPluginSession::hasUncapturedState() const { return stateRevision() > impl->acknowledgedStateRevision; }
+void IsolatedPluginSession::acknowledgeCapturedRevision(uint64_t revision) { impl->acknowledgedStateRevision = revision; }
 juce::String IsolatedPluginSession::captureFailure() const { const std::lock_guard<std::mutex> lock(impl->mutex); return impl->captureError; }
 juce::String IsolatedPluginSession::capturedState() const { const std::lock_guard<std::mutex> lock(impl->mutex); return impl->cached; }
 bool IsolatedPluginSession::poll() { return impl->proxy && impl->proxy->poll(); }

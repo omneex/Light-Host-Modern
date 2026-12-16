@@ -694,3 +694,70 @@ TEST_CASE("Canonical portable layout enforces peer, host, and helper authority w
 {
     testPackagedDiscoveryAndIdentityMismatches(Distribution::portable, requireExecutables());
 }
+
+TEST_CASE("Cancel does not poison the next release metadata check", "[update][authority]")
+{
+    FixtureDirectory root;
+    const auto metadata = root.path / L"update-fixture.json";
+    writeTextFile(metadata, R"({"tag_name":"v2.0.1","html_url":"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v2.0.1"})");
+    auto service = std::make_shared<lightHostModern::ui::UpdateService>();
+    service->cancel();
+    service->checkWithEnvironmentAsync(L"2.0.0", L"", {}, nullptr, {{}, {}, metadata}).get();
+    REQUIRE(service->latest.available);
+    REQUIRE(service->latest.version == L"v2.0.1");
+}
+
+TEST_CASE("Update history exposes terminal apply results and skips validation failures", "[update][authority]")
+{
+    FixtureDirectory root;
+    lightHostModern::RuntimeProfile profile;
+    profile.test = true;
+    profile.directory = root.path;
+    const auto reports = root.path / L"Temp" / L"Updates";
+    const auto result = reports / L"apply" / L"update-result.json";
+    const auto validation = reports / L"validation" / L"update-result.json";
+    fs::create_directories(result.parent_path());
+    fs::create_directories(validation.parent_path());
+    auto service = std::make_shared<lightHostModern::ui::UpdateService>();
+
+    writeTextFile(result, R"({"state":"restart_location_unknown","exitCode":0})");
+    writeTextFile(validation, R"({"state":"storage_failed"})");
+    fs::last_write_time(validation, fs::last_write_time(result) + std::chrono::seconds(1));
+    service->loadApplicationResultAsync(profile).get();
+    REQUIRE(service->applicationState == "restart_location_unknown");
+    REQUIRE(service->applicationLog == result);
+
+    writeTextFile(result, R"({"state":"storage_failed","phase":"apply"})");
+    service->loadApplicationResultAsync(profile).get();
+    REQUIRE(service->applicationState == "storage_failed");
+    REQUIRE(service->applicationLog == result);
+
+    writeTextFile(result, R"({"state":"update_apply_failed","phase":"apply","detail":"portable_rolled_back","portableCandidate":{"id":"2.0.1"}})");
+    service->loadApplicationResultAsync(profile).get();
+    REQUIRE(service->applicationState == "portable_rolled_back");
+}
+
+TEST_CASE("Update history waits for an active portable restart to report its result", "[update][authority]")
+{
+    FixtureDirectory root;
+    lightHostModern::RuntimeProfile profile;
+    profile.test = true;
+    profile.directory = root.path;
+    const auto operation = root.path / L"Temp" / L"Updates" / L"apply";
+    fs::create_directories(operation);
+    const auto result = operation / L"update-result.json";
+    writeTextFile(result, R"({"state":"installing","phase":"apply","portableCandidate":{"id":"2.0.1"}})");
+    auto service = std::make_shared<lightHostModern::ui::UpdateService>();
+    service->loadApplicationResultAsync(profile).get();
+    REQUIRE(service->applicationState == "portable_pending");
+
+    auto helperLease = updateCacheLease(operation, true);
+    const auto load = service->loadApplicationResultAsync(profile);
+    Sleep(200);
+    const auto final = operation / L"update-result.pending";
+    writeTextFile(final, R"({"state":"completed","phase":"apply","portableCandidate":{"id":"2.0.1"}})");
+    REQUIRE(MoveFileExW(final.c_str(), result.c_str(), MOVEFILE_REPLACE_EXISTING));
+    helperLease.reset();
+    load.get();
+    REQUIRE(service->applicationState == "completed");
+}

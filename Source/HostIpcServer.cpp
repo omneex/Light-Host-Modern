@@ -552,10 +552,13 @@ void HostIpcServer::drainMutations()
     };
     const auto request = lightHostModern::ipc::parseRequest(json);
     const auto action = request.command == "operating-command" ? request.args[0]["action"].toString() : String();
+    const bool checkBeforeSwitch = (action == "activate" || (action == "mode"
+        && request.args[0]["mode"].toString() != (engine.isChainMode() ? "chain" : "list")))
+        && !static_cast<bool>(request.args[0]["discard"]);
     const bool capture = request.command == "flush-session" || (request.command == "quit-host" && engine.isSessionWritable())
         || request.command == "restart-host" || request.command == "factory-reset" || request.command == "duplicate-plugin"
         || action == "save" || action == "create" || action == "overwrite" || action == "isolation"
-        || action == "activate" || action == "mode" || action == "duplicate" || action == "remove" || action == "batch"
+        || checkBeforeSwitch || action == "remove" || action == "batch"
         || action == "undo" || action == "redo" || action == "add" || action == "mixer-channels";
     String captureError, captureErrorMessage;
     if (capture) {
@@ -1015,7 +1018,9 @@ String HostIpcServer::dispatchRequest(const lightHostModern::ipc::Request& reque
 	{
 		try
 		{
-			PluginInstanceId created; engine.duplicatePlugin(index, &created);
+			PluginInstanceId created;
+			if (const auto error = engine.duplicatePlugin(index, created); error.isNotEmpty())
+				return "{\"status\":\"error\",\"message\":" + quote(error) + "}";
 			return "{\"status\":\"ok\",\"instanceId\":" + quote(created) + "}";
 		}
 		catch (...)

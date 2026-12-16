@@ -33,7 +33,7 @@ struct RealtimeHostStats
 
 struct PluginSlot : private AudioProcessorListener
 {
-	explicit PluginSlot(PluginDescription descriptionIn, std::unique_ptr<AudioPluginInstance> processorIn);
+	explicit PluginSlot(PluginDescription descriptionIn, std::unique_ptr<AudioPluginInstance> processorIn, bool captureInitialState = true);
 	~PluginSlot();
 
 	void prepare(double sampleRateIn, int blockSizeIn, int hostChannels = 2);
@@ -54,7 +54,7 @@ struct PluginSlot : private AudioProcessorListener
 	std::atomic<bool> bypassed { false };
 	std::atomic<bool> processDisabled { false };
 	std::atomic<bool> processFailed { false };
-	std::atomic<bool> stateDirty { true };
+	std::atomic<bool> stateDirty;
     // Notifications may be consumed by the autosave timer while a capture is
     // still running. The revision survives that consumption.
     std::atomic<uint64_t> stateRevision { 1 };
@@ -162,6 +162,7 @@ public:
 	void setDiagnosticsEnabled(bool enabled);
 	bool setGlobalMuted(bool value) { return globalControls.setMuted(value); }
 	bool setGlobalBypassed(bool value) { return globalControls.setBypassed(value); }
+    void restoreGlobalControls(bool mute, bool bypass);
 	void setMonoInputs(bool value) noexcept { monoInputs.store(value, std::memory_order_relaxed); }
     bool isMonoInputs() const noexcept { return monoInputs.load(std::memory_order_relaxed); }
     void setMonoOutput(bool value) noexcept { monoOutput.store(value, std::memory_order_relaxed); }

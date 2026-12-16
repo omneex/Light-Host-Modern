@@ -13,6 +13,13 @@ public:
     bool isMuted() const noexcept { return muted.load(); }
     bool isBypassed() const noexcept { return bypassed.load(); }
 
+    // A restored mute must be effective from the first sample.
+    void restoreMute(bool mute) noexcept
+    {
+        muted.store(mute);
+        muteGain = mute ? 0.0f : 1.0f;
+    }
+
     bool prepare(int channels, int blockSize, int latency, double sampleRate)
     {
         const bool compatible = dryDelay.prepare(channels, blockSize, latency, sampleRate);

@@ -2824,9 +2824,12 @@ namespace winrt::LightHostModernWinUI::implementation
         const auto& state = updateService->applicationState;
         UpdateResultCard().Visibility(Visibility::Visible);
         UpdateResultCard().Severity(state == "completed" ? InfoBarSeverity::Success
+            : state == "portable_pending" ? InfoBarSeverity::Informational
             : state == "restart_required" || state == "cancelled" ? InfoBarSeverity::Warning : InfoBarSeverity::Error);
-        UpdateResultCard().Message(localization.text("update.result." + state,
-            L"The update did not finish. Open the log for details."));
+        const auto message = localization.text("update.result." + state);
+        UpdateResultCard().Message(message.empty()
+            ? localization.text("update.result.failed", L"The update did not finish. Open the log for details.")
+            : message);
         UpdateResultLog().Content(box_value(localization.text("update.viewLog", L"View update log")));
     }
 

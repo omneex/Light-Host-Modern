@@ -203,12 +203,13 @@ public:
         if(valid(state.previous)){state.confirmed=state.previous;state.previous={};save(state);return state.confirmed;}
         const auto first=initial();require(valid(first),"no_complete_version");state.confirmed=first;state.previous={};save(state);return first;
     }
-    void activate(const PayloadRef& candidate) const {
+    uint64_t activate(const PayloadRef& candidate) const {
         auto state=load();require(!state.launching&&state.candidate.empty(),"operation_conflict");require(valid(candidate),"package_invalid");
         const auto current=readObject(root/L"versions"/state.confirmed.id.toWideCharPointer()/L"payload-manifest.json");
         const auto next=readObject(root/L"versions"/candidate.id.toWideCharPointer()/L"payload-manifest.json");
         require(*parseVersion(next["version"].toString().toWideCharPointer())>*parseVersion(current["version"].toString().toWideCharPointer()),"downgrade_refused");
         state.candidate=candidate;state.launching=false;save(state);
+        return state.sequence;
     }
     void pruneRetired() const noexcept {
         try {

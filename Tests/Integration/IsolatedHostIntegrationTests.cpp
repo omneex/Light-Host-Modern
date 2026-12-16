@@ -1,4 +1,5 @@
 ﻿#include "Harness/IntegrationHarness.h"
+#include "RoutingGraph.h"
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
 #include <chrono>
@@ -126,6 +127,12 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
         REQUIRE(failures->contains(id));
         REQUIRE(snapshot["diagnostics"]["session"]["error"].toString().isEmpty());
     }
+    auto disableIsolation = makeJsonObject({{"action", "isolation"}, {"id", id}, {"enabled", false},
+                                            {"profileId", snapshot["operating"]["activeProfile"]},
+                                            {"generation", snapshot["operating"]["generation"]}});
+    const auto rejected = host.mutate("operating-command", makeJsonArray({disableIsolation}), 45000);
+    REQUIRE(rejected["status"].toString() == "error");
+    REQUIRE(static_cast<bool>(isolatedPlugin(host)["isolated"]));
     xml = isolatedSession(host);
     REQUIRE(xml != nullptr);
     instance = xml->getChildByName("INSTANCE");
@@ -138,9 +145,18 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
     snapshot = host.snapshot();
     auto *failures = snapshot["diagnostics"]["session"]["captureFailures"].getArray();
     REQUIRE((failures == nullptr || failures->isEmpty()));
+    REQUIRE(isolatedPlugin(host)["worker"]["captureError"].toString().isEmpty());
     isolatedOperating(
         host, makeJsonObject({{"action", "create"}, {"name", "Isolated profile"}, {"includeAudio", false}}));
     const auto profileId = host.snapshot()["operating"]["activeProfile"];
+    REQUIRE_FALSE(static_cast<bool>(host.snapshot()["operating"]["dirty"]));
+    isolatedOperating(host, makeJsonObject({{"action", "mode"}, {"mode", "chain"}}));
+    REQUIRE(host.snapshot()["operating"]["pendingMode"].toString() == "chain");
+    isolatedOperating(host, makeJsonObject({{"action", "mode"}, {"mode", "list"}}));
+    isolatedOperating(host, makeJsonObject({{"action", "activate"}, {"id", profileId}}));
+    isolatedWait([&] { return isolatedPlugin(host)["loading"].toString() == "loaded"; });
+    const auto currentWorkerPid = static_cast<int>(isolatedPlugin(host)["worker"]["pid"]);
+    REQUIRE(currentWorkerPid > 0);
     const auto duplicate = isolatedChange(host, "duplicate-plugin", makeJsonArray({id}));
     isolatedWait(
         [&]
@@ -151,7 +167,7 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
     auto other = isolatedPlugin(host, 1);
     REQUIRE(other["instanceId"] == duplicate["instanceId"]);
     REQUIRE(static_cast<bool>(other["isolated"]));
-    REQUIRE(static_cast<int>(other["worker"]["pid"]) != workerPid);
+    REQUIRE(static_cast<int>(other["worker"]["pid"]) != currentWorkerPid);
     isolatedOperating(host, makeJsonObject({{"action", "overwrite"}, {"id", profileId}}));
     isolatedChange(host, "flush-session");
     host.stop();
@@ -202,4 +218,45 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
     REQUIRE(second != nullptr);
     REQUIRE(second->getStringAttribute("isolated") == "1");
     REQUIRE(second->getNextElementWithTagName("INSTANCE") == nullptr);
+}
+
+TEST_CASE("Duplicate plugin returns an IPC error when the Chain canvas is full", "[integration][isolated-host]")
+{
+    IsolatedHostFixture host(L"full-chain");
+    const auto binary = resolveTestBinaryPaths();
+    REQUIRE(std::filesystem::exists(binary.scenarioPluginVst3));
+    host.start();
+    isolatedOperating(host, makeJsonObject({{"action", "mode"}, {"mode", "chain"}, {"discard", true}}));
+    host.stop();
+    host.start();
+    REQUIRE(host.snapshot()["operating"]["mode"].toString() == "chain");
+    isolatedChange(host, "begin-plugin-scan");
+    isolatedChange(host, "scan-plugin-path", makeJsonArray({juce::String(binary.scenarioPluginVst3.c_str())}));
+    isolatedWait([&] { return !static_cast<bool>(host.request("plugin-scan-status")["active"]); });
+    const auto known = host.snapshot()["knownPluginList"][0]["knownId"];
+    REQUIRE(known.toString().isNotEmpty());
+    isolatedChange(host, "add-known-plugin", makeJsonArray({known}));
+    const auto id = isolatedPlugin(host)["instanceId"];
+    REQUIRE(id.toString().isNotEmpty());
+
+    lightHostModern::RoutingGraph graph;
+    juce::String parseError;
+    REQUIRE(lightHostModern::RoutingGraph::parse(host.snapshot()["operating"]["graph"], graph, parseError));
+    while (graph.nodes.size() < lightHostModern::RoutingGraph::maxNodes) {
+        lightHostModern::RouteNode mixer;
+        mixer.id = "mixer-" + juce::String(static_cast<int>(graph.nodes.size()));
+        mixer.kind = "mixer";
+        mixer.inputs = 8;
+        graph.nodes.push_back(std::move(mixer));
+    }
+    isolatedOperating(host, makeJsonObject({{"action", "graph"}, {"graph", graph.json()}}));
+
+    const auto result = host.mutate("duplicate-plugin", makeJsonArray({id}));
+    REQUIRE(result["status"].toString() == "error");
+    REQUIRE(result["instanceId"].isVoid());
+    const auto snapshot = host.snapshot();
+    REQUIRE(snapshot["activePlugins"].getArray() != nullptr);
+    REQUIRE(snapshot["activePlugins"].getArray()->size() == 1);
+    REQUIRE(snapshot["operating"]["graph"]["nodes"].getArray() != nullptr);
+    REQUIRE(snapshot["operating"]["graph"]["nodes"].getArray()->size() == lightHostModern::RoutingGraph::maxNodes);
 }

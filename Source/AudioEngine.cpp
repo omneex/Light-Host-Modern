@@ -691,7 +691,8 @@ void AudioEngine::loadActivePlugins()
                         throw std::runtime_error("Saved plugin channel configuration is no longer supported");
                 }
                 record.busLayout = lightHostModern::pluginBuses::encode(processor->getBusesLayout());
-                slot = std::make_shared<PluginSlot>(description, std::move(processor));
+                const bool captureInitialState = record.stateCaptureAllowed && record.lastValidState.isEmpty();
+                slot = std::make_shared<PluginSlot>(description, std::move(processor), captureInitialState);
                 slot->instanceId = record.id;
                 ++snapshot->rebuiltSlots;
             }
@@ -756,19 +757,24 @@ bool AudioEngine::addKnownPluginByIndex(int sortedIndex, PluginInstanceId* creat
     return findActiveSlotFor(id) != nullptr;
 }
 
-void AudioEngine::duplicatePlugin(int sortedIndex, PluginInstanceId* createdId)
+String AudioEngine::duplicatePlugin(int sortedIndex, PluginInstanceId& createdId)
 {
-    if (isChainMode() && instances.graph.nodes.size() >= lightHostModern::RoutingGraph::maxNodes) return;
-    if (createdId) createdId->clear();
-    if (!instances.writable || sessionLoadSuppressed || !isPositiveAndBelow(sortedIndex, static_cast<int>(instances.records.size()))) return;
-    savePluginStates();
-    auto record = instances.records[static_cast<size_t>(sortedIndex)];
+    createdId.clear();
+    if (isChainMode() && instances.graph.nodes.size() >= lightHostModern::RoutingGraph::maxNodes) return "The canvas is full.";
+    if (!isSessionWritable() || !isPositiveAndBelow(sortedIndex, static_cast<int>(instances.records.size()))) return "This plugin cannot be duplicated.";
+    const auto id = instances.records[static_cast<size_t>(sortedIndex)].id;
+    if (!capturePluginStates(StateCaptureMode::all) || stateCaptureFailures.contains(id))
+        return "The latest plugin settings could not be captured. Try duplicating again.";
+    const auto index = instances.indexOf(id);
+    if (index < 0) return "This plugin instance no longer exists.";
+    auto record = instances.records[static_cast<size_t>(index)];
     record.id = Uuid().toString();
-    if (createdId) *createdId = record.id;
-    instances.records.insert(instances.records.begin() + sortedIndex + 1, std::move(record));
+    createdId = record.id;
+    instances.records.insert(instances.records.begin() + index + 1, std::move(record));
     routingUndo.clear(); routingRedo.clear();
     loadActivePlugins();
     saveActivePluginChain(false);
+    return {};
 }
 
 int AudioEngine::removeKnownPluginByIndex(int sortedIndex)
@@ -883,17 +889,13 @@ void AudioEngine::deletePluginStates()
     saveActivePluginChain(false);
 }
 
-void AudioEngine::savePluginStates(bool captureAll)
-{
-    capturePluginStates(captureAll ? StateCaptureMode::all : StateCaptureMode::pending);
-}
-
 bool AudioEngine::capturePluginStates(StateCaptureMode mode)
 {
     const bool captureAll = mode == StateCaptureMode::all;
     const bool deferredOnly = mode == StateCaptureMode::deferredInProcess;
+    const bool isolatedResultsOnly = mode == StateCaptureMode::isolatedResults;
     if (!instances.writable || sessionLoadSuppressed) return true;
-    if (!captureAll && isolatedCaptureBarrier) return true;
+    if (!captureAll && !isolatedResultsOnly && isolatedCaptureBarrier) return true;
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
     if (captureAll) stateCaptureFailures.clear();
     const auto snapshot = hostProcessor.getActiveSnapshot();
@@ -902,6 +904,7 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
     bool captured = false;
     bool newerStatePending = false;
     bool deferred = false;
+    bool inProcessPending = false;
     bool attempted = captureAll;
     bool captureComplete = true;
     for (const auto& slot : snapshot->slots)
@@ -912,6 +915,7 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
         if (index < 0 || (!captureAll && pendingStateCaptures.count(id) == 0)) continue;
         const auto& record = instances.records[static_cast<size_t>(index)];
         if (deferredOnly && record.isolated) continue;
+        if (isolatedResultsOnly && !record.isolated) { inProcessPending = true; continue; }
         // An attached backend can resume callbacks after a transient stop.
         // Wait until it has been removed before suspending audio for autosave.
         if (!captureAll && !record.isolated && deviceManager.getCurrentAudioDevice() != nullptr) {
@@ -919,20 +923,24 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
             continue;
         }
         if (deferredOnly) stateCaptureFailures.removeString(id);
-        else if (!attempted) stateCaptureFailures.clear();
+        else if (!attempted && !isolatedResultsOnly) stateCaptureFailures.clear();
         attempted = true;
         if (record.isolated) {
             const auto found = isolatedPlugins.find(id);
             if (found == isolatedPlugins.end()) { stateCaptureFailures.add(id); continue; }
-            auto& ticket = isolatedCaptures[id];
-            if (ticket.ticket && (ticket.generation != operatingGeneration || ticket.session.lock() != found->second
-                || ticket.slot.lock() != slot)) ticket = {};
-            if (!ticket.ticket) {
-                slot->stateDirty.exchange(false);
-                const auto revision = slot->stateRevision.load();
-                ticket = {found->second->requestCapture(isolatedCaptureBudget(id)), revision,
-                    operatingGeneration, found->second, slot};
+            auto ticketIt = isolatedCaptures.find(id);
+            if (ticketIt != isolatedCaptures.end() && (ticketIt->second.generation != operatingGeneration
+                || ticketIt->second.session.lock() != found->second || ticketIt->second.slot.lock() != slot)) {
+                isolatedCaptures.erase(ticketIt);
+                ticketIt = isolatedCaptures.end();
             }
+            if (ticketIt == isolatedCaptures.end()) {
+                if (isolatedResultsOnly) { captureComplete = false; continue; }
+                slot->stateDirty.exchange(false);
+                ticketIt = isolatedCaptures.emplace(id, IsolatedCapture{found->second->requestCapture(isolatedCaptureBudget(id)),
+                    operatingGeneration, found->second, slot}).first;
+            }
+            const auto& ticket = ticketIt->second;
             if (!found->second->captureFinished(ticket.ticket)) {
                 pendingStateCaptures.insert(id); captureComplete = false; continue;
             }
@@ -941,7 +949,7 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
                 stateCaptureFailures.add(id); pendingStateCaptures.insert(id); isolatedCaptures.erase(id); continue;
             }
             const auto state = result.state;
-            const bool changed = slot->stateChangedSince(ticket.revision) || found->second->stateRevision() != result.revision;
+            const bool changed = found->second->stateRevision() != result.revision;
             // Other captures may have used some headroom while this worker was
             // busy. Revalidate against the current session before committing.
             size_t available = lightHostModern::maximumSessionStateBytes - 4u * 1024 * 1024;
@@ -951,6 +959,11 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
             }
             isolatedCaptures.erase(id);
             if (state.getNumBytesAsUTF8() > available) { stateCaptureFailures.add(id); pendingStateCaptures.insert(id); continue; }
+            // The worker revision is authoritative for proxy edits, including a
+            // notification polled while this capture was running.
+            found->second->acknowledgeCapturedRevision(result.revision);
+            stateCaptureFailures.removeString(id);
+            slot->stateDirty.exchange(false);
             instances.records[static_cast<size_t>(index)].lastValidState = state;
             if (changed) { pendingStateCaptures.insert(id); newerStatePending = true; captureComplete = false; }
             else pendingStateCaptures.erase(id);
@@ -1002,9 +1015,21 @@ bool AudioEngine::capturePluginStates(StateCaptureMode mode)
     // Failed/oversized captures remain pending for an edit or explicit retry;
     // repeating those every second would unnecessarily suspend their audio.
     const bool pollIsolatedCaptures = !deferredOnly && !isolatedCaptures.empty();
-    stateCaptureDue = !pollIsolatedCaptures && !newerStatePending ? 0
-        : Time::getMillisecondCounterHiRes() + (pollIsolatedCaptures ? 250 : 1000);
-    inProcessCaptureDeferred = deferred;
+    if (!isolatedResultsOnly || !inProcessPending || pollIsolatedCaptures || newerStatePending)
+        stateCaptureDue = !pollIsolatedCaptures && !newerStatePending ? 0
+            : Time::getMillisecondCounterHiRes() + (pollIsolatedCaptures ? 250 : 1000);
+    if (!isolatedResultsOnly) inProcessCaptureDeferred = deferred;
+    if (captureAll) {
+        for (const auto& slot : snapshot->slots) {
+            if (!slot || !slot->stateDirty.load() || slot->processDisabled.load()) continue;
+            const auto index = instances.indexOf(slot->instanceId);
+            if (index >= 0 && instances.records[static_cast<size_t>(index)].stateCaptureAllowed)
+                captureComplete = false;
+        }
+        for (const auto& worker : isolatedPlugins)
+            if (worker.second->hasUncapturedState() && findActiveSlotFor(worker.first) != nullptr)
+                captureComplete = false;
+    }
     if (attempted) ++chainVersion;
     if (captured) { if (isDiagnosticsEnabled()) ++pluginStateSaveCount; saveActivePluginList(); }
     return captureComplete;
@@ -1078,7 +1103,7 @@ void AudioEngine::setDiagnosticsEnabled(bool enabled)
 void AudioEngine::saveActivePluginChain(bool saveProcessorStates)
 {
 	if (saveProcessorStates)
-		savePluginStates();
+		capturePluginStates(StateCaptureMode::all);
 
 	saveActivePluginList();
 }
@@ -1108,14 +1133,14 @@ bool AudioEngine::prepareIsolatedStateCapture(bool start)
 {
     if (start) isolatedCaptureBarrier = true;
     bool ready = true;
+    const auto snapshot = hostProcessor.getActiveSnapshot();
     for (const auto& item : isolatedPlugins) {
         if (item.second->failure().isNotEmpty()) continue; // Preserve the last valid state of a failed worker.
-        auto& ticket = isolatedCaptures[item.first];
-        const auto snapshot = hostProcessor.getActiveSnapshot();
         std::shared_ptr<PluginSlot> slot;
         if (snapshot) for (const auto& candidate : snapshot->slots)
             if (candidate && candidate->instanceId == item.first) { slot = candidate; break; }
         if (!slot) continue;
+        auto& ticket = isolatedCaptures[item.first];
         bool needsCapture = start || !ticket.ticket || ticket.generation != operatingGeneration
             || ticket.session.lock() != item.second || ticket.slot.lock() != slot;
         if (!needsCapture && item.second->captureFinished(ticket.ticket)) {
@@ -1123,12 +1148,11 @@ bool AudioEngine::prepareIsolatedStateCapture(bool start)
             // Mutations wait for the newer revision too. The host barrier's
             // absolute deadline prevents continuously changing plugins starving the queue.
             needsCapture = result.error.isEmpty() && (result.ticket != ticket.ticket
-                || slot->stateChangedSince(ticket.revision) || item.second->stateRevision() != result.revision);
+                || item.second->stateRevision() != result.revision);
         }
         if (needsCapture) {
             slot->stateDirty.exchange(false);
-            const auto revision = slot->stateRevision.load();
-            ticket = {item.second->requestCapture(isolatedCaptureBudget(item.first)), revision,
+            ticket = {item.second->requestCapture(isolatedCaptureBudget(item.first)),
                 operatingGeneration, item.second, slot};
             // Autosave must still harvest this ticket once the barrier releases.
             pendingStateCaptures.insert(item.first);

@@ -508,7 +508,12 @@ TEST_CASE("Signed portable update lifecycle", "[.package][portable-update]")
                 f.stopProfile();
                 REQUIRE(f.process.wait(60000));
                 REQUIRE(f.process.code() == 0);
-                REQUIRE(f.result()["state"].toString() == "completed");
+                const auto result = f.result();
+                REQUIRE(result["state"].toString() == "completed");
+                REQUIRE(result["phase"].toString() == "apply");
+                REQUIRE(result["portableCandidate"]["id"].toString() == candidate["id"].toString());
+                REQUIRE(result["portableCandidate"]["inventoryHash"].toString() == candidate["inventoryHash"].toString());
+                REQUIRE(f.state(baseline)["confirmed"]["id"].toString() == candidate["id"].toString());
             }
             f.cancel = nullptr;
         };

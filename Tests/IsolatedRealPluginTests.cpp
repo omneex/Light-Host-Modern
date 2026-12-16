@@ -2,6 +2,8 @@
 #include "BoundedInput.h"
 #include "PluginWorkerProtocol.h"
 #include <iostream>
+#include <cwchar>
+#include <string>
 #include <thread>
 #include <shellapi.h>
 #include <catch2/catch_session.hpp>
@@ -17,12 +19,14 @@ template<class Predicate> void await(Predicate ready) {
     while (!ready()) { if (GetTickCount64() > deadline) throw std::runtime_error("Isolated real plugin timed out"); Thread::sleep(5); }
 }
 }
-static int runSinglePlugin()
+static int runSinglePlugin(const std::wstring& workerPath,
+                           const std::wstring& formatArg,
+                           const std::wstring& modulePath,
+                           const std::wstring& reportPath)
 {
     ScopedJuceInitialiser_GUI initialization;
-    int count = 0; auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (count != 5) { LocalFree(args); return 2; }
-    const File workerFile{String(args[1])}, module{String(args[3])}, report{String(args[4])}; const String formatName(args[2]); LocalFree(args);
+    const File workerFile{String(workerPath.c_str())}, module{String(modulePath.c_str())}, report{String(reportPath.c_str())};
+    const String formatName(formatArg.c_str());
     auto result = var(new DynamicObject()); auto& fields = *result.getDynamicObject(); fields.setProperty("module", module.getFullPathName());
     try {
         // This opt-in runner also runs under a process deadline. Discovery never
@@ -65,13 +69,30 @@ static int runSinglePlugin()
 
 int main(int argc, char** argv)
 {
+    constexpr auto* usage =
+        "Use --single-plugin <worker> <format> <module> <report>, or select [.real-plugin] with LIGHTHOST_ISOLATED_REAL_PLUGIN_PATHS set to a JSON array.\n";
     int count = 0;
     auto** wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
-    const bool single = wideArgs && count == 5 && wideArgs[1][0] != L'-' && wideArgs[1][0] != L'[';
-    if (wideArgs) LocalFree(wideArgs);
-    if (single) return runSinglePlugin();
-    if (argc == 1) {
-        std::cerr << "Use <worker> <format> <module> <report>, or select [.real-plugin] with LIGHTHOST_ISOLATED_REAL_PLUGIN_PATHS set to a JSON array.\n";
+    if (!wideArgs)
+        return 2;
+    struct WideArgsCleanup
+    {
+        LPWSTR* args;
+        ~WideArgsCleanup() { LocalFree(args); }
+    } cleanup{wideArgs};
+
+    if (count >= 2 && std::wcscmp(wideArgs[1], L"--single-plugin") == 0)
+    {
+        if (count != 6)
+        {
+            std::cerr << usage;
+            return 2;
+        }
+        return runSinglePlugin(wideArgs[2], wideArgs[3], wideArgs[4], wideArgs[5]);
+    }
+    if (argc == 1)
+    {
+        std::cerr << usage;
         return 2;
     }
     return Catch::Session().run(argc, argv);

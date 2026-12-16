@@ -710,6 +710,49 @@ TEST_CASE("Startup routing silences input during restore, rejects invalid graphs
     verifyStartupRouting();
 }
 
+TEST_CASE("Restoring a muted profile silences the first block and live mute still ramps", "[realtime][unit]")
+{
+    auto host = std::make_unique<RealtimeHostProcessor>();
+    constexpr int samples = 512;
+    AudioBuffer<float> audio(2, samples);
+    MidiBuffer midi;
+    const auto processSignal = [&] {
+        for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+            FloatVectorOperations::fill(audio.getWritePointer(channel), 0.5f, samples);
+        host->processBlock(audio, midi);
+    };
+
+    SECTION("startup restore precedes audio preparation")
+    {
+        host->restoreGlobalControls(true, false);
+        host->prepareToPlay(48000, 64);
+        host->publishSnapshot(std::make_shared<ChainSnapshot>());
+    }
+    SECTION("a running callback has already processed unmuted audio")
+    {
+        host->prepareToPlay(48000, 64);
+        host->publishSnapshot(std::make_shared<ChainSnapshot>());
+        processSignal();
+        REQUIRE(audio.getSample(0, samples - 1) == 0.5f);
+        host->restoreGlobalControls(true, false);
+    }
+
+    processSignal();
+    REQUIRE(audio.getMagnitude(0, samples) == 0.0f);
+    REQUIRE(audio.getMagnitude(1, samples) == 0.0f);
+
+    REQUIRE(host->setGlobalMuted(false));
+    processSignal();
+    REQUIRE(audio.getSample(0, 0) > 0.0f);
+    REQUIRE(audio.getSample(0, 0) < 0.5f);
+    REQUIRE(audio.getSample(0, samples - 1) == 0.5f);
+
+    REQUIRE(host->setGlobalMuted(true));
+    processSignal();
+    REQUIRE(audio.getSample(0, 0) > 0.0f);
+    REQUIRE(audio.getSample(0, samples - 1) == 0.0f);
+}
+
 TEST_CASE("Bus inventory queries reconcile latency without repreparing or misaligning bypass impulses", "[realtime][unit]")
 {
     verifyBusQueryLatency();

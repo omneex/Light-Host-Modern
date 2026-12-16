@@ -313,7 +313,6 @@ target_sources(LightHostModernCore
         Source/OperatingProfiles.cpp
         Source/SessionStore.cpp
         Source/DeviceController.cpp
-        Source/LightHostModernController.cpp
         Source/PluginWindow.cpp
         Source/RealtimeHostProcessor.cpp
         Source/PluginScanController.cpp)

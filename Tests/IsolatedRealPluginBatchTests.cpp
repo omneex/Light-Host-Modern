@@ -6,7 +6,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace fs = std::filesystem;
 namespace {
@@ -35,8 +34,8 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
 };
-void runModule(const fs::path& runner, const fs::path& worker, const std::wstring& format,
-               const fs::path& module, const fs::path& report, DWORD timeout)
+DWORD runModule(const fs::path& runner, const fs::path& worker, const std::wstring& format,
+                const fs::path& module, const fs::path& report, DWORD timeout)
 {
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.value) throw std::runtime_error("Cannot create runner job");
@@ -45,8 +44,8 @@ void runModule(const fs::path& runner, const fs::path& worker, const std::wstrin
     if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
         throw std::runtime_error("Cannot configure runner job");
     using lightHostModern::update::quoteArgument;
-    auto command = quoteArgument(runner.wstring()) + L" " + quoteArgument(worker.wstring()) + L" " + quoteArgument(format)
-        + L" " + quoteArgument(module.wstring()) + L" " + quoteArgument(report.wstring());
+    auto command = quoteArgument(runner.wstring()) + L" --single-plugin " + quoteArgument(worker.wstring()) + L" "
+        + quoteArgument(format) + L" " + quoteArgument(module.wstring()) + L" " + quoteArgument(report.wstring());
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(runner.c_str(), command.data(), nullptr, nullptr, FALSE,
@@ -64,9 +63,34 @@ void runModule(const fs::path& runner, const fs::path& worker, const std::wstrin
         throw std::runtime_error("Plugin test timed out: " + module.u8string());
     }
     if (wait != WAIT_OBJECT_0) throw std::runtime_error("Cannot wait for per-plugin runner");
+    DWORD exitCode = 0;
+    if (!GetExitCodeProcess(process.value, &exitCode)) throw std::runtime_error("Cannot read per-plugin runner exit code");
     if (!fs::exists(report)) throw std::runtime_error("Plugin test crashed before report: " + module.u8string());
+    return exitCode;
 }
 juce::File file(const fs::path& path) { return juce::File(juce::String(path.c_str())); }
+
+void recordModuleExit(juce::DynamicObject& report, DWORD exitCode)
+{
+    if (exitCode != 0) {
+        report.setProperty("passed", false);
+        report.setProperty("runnerExitCode", juce::int64(exitCode));
+    }
+}
+}
+
+TEST_CASE("Isolated plugin summary requires a clean runner exit", "[isolated-plugin-summary]")
+{
+    auto report = juce::JSON::parse(juce::String(R"({"passed":true})"));
+    auto* fields = report.getDynamicObject();
+    REQUIRE(fields != nullptr);
+    recordModuleExit(*fields, 0);
+    CHECK(static_cast<bool>(report["passed"]));
+    recordModuleExit(*fields, 23);
+    CHECK_FALSE(static_cast<bool>(report["passed"]));
+    CHECK(juce::int64(report["runnerExitCode"]) == 23);
+    recordModuleExit(*fields, 0);
+    CHECK_FALSE(static_cast<bool>(report["passed"]));
 }
 
 TEST_CASE("Isolated real plugin batch", "[.real-plugin][isolated-real-plugin]")
@@ -108,13 +132,19 @@ TEST_CASE("Isolated real plugin batch", "[.real-plugin][isolated-real-plugin]")
         REQUIRE(text.isNotEmpty());
         const auto module = fs::absolute(fs::path(text.toWideCharPointer()));
         const auto report = output / (std::to_wstring(index + 1) + L".json");
-        runModule(runner, worker, format, module, report, static_cast<DWORD>(seconds * 1000));
+        const auto exitCode = runModule(runner, worker, format, module, report, static_cast<DWORD>(seconds * 1000));
         const auto result = juce::JSON::parse(file(report));
-        REQUIRE(result.isObject());
+        auto* fields = result.getDynamicObject();
+        REQUIRE(fields != nullptr);
+        recordModuleExit(*fields, exitCode);
         results.add(result);
         std::cout << juce::JSON::toString(result) << '\n';
     }
     REQUIRE(file(output / L"results.json").replaceWithText(juce::JSON::toString(results.size() == 1 ? results[0] : juce::var(results), false)));
-    for (const auto& result : results) REQUIRE(static_cast<bool>(result["passed"]));
+    for (int index = 0; index < results.size(); ++index) {
+        const auto& result = results[index];
+        INFO("Module: " << modules[index].toString().toStdString());
+        REQUIRE(static_cast<bool>(result["passed"]));
+    }
     std::cout << "PASS real-plugin isolated editor/audio/state/restore: " << output.u8string() << '\n';
 }

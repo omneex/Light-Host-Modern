@@ -232,6 +232,14 @@ binary bytes across toolchains or build timestamps.
 
 The native host can check for new releases and notify through Windows while the UI is closed. The WinUI shell separately retrieves release metadata for Settings. Internal downloads require a trusted signed update manifest as well as matching size, SHA-256, package identity, version and architecture. MSI updates use a helper that waits for durable session shutdown before starting Windows Installer. Portable updates stage a complete signed version and switch durable selection descriptors after shutdown; the stable launcher confirms startup or returns to a complete previous version. Old flat portables require manual migration to the launcher layout. The user can also choose a browser download. See [Update contract](update-contract.md).
 
+Run the portable updater UI suite from the repository root after a Release build, with an interactive Windows desktop and **winapp** available. Supply a newer portable ZIP, its **release-artifacts.json**, and both **update-manifest.json** and **update-manifest.sig** from the same release signed by a key trusted by the baseline.
+
+~~~powershell
+& '.\WinUI\ui-tests-updater.ps1' -PackageDirectory 'out/portable-update-v2.0.0'
+~~~
+
+The default baseline stages the local Release build with the test-only 1.9.9 helper fixture. To test a particular older release, pass its freshly extracted versioned portable directory as **-BaselineDirectory**. The suite runs its English UI checks in a disposable copy with isolated audio-disabled profiles and writes results under **out/ui-updater**.
+
 ## Repository layout
 
 ```text

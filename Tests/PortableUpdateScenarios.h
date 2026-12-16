@@ -2,6 +2,8 @@
 // memory for each test; no production trust root or private key is modified.
 #pragma once
 
+#include <string_view>
+
 namespace
 {
 struct TestSigningKey
@@ -229,6 +231,7 @@ TEST_CASE("Versioned update stages complete payload and never rewrites launcher 
     expectError("operation_conflict", [&] { auto other = store.lock(); });
 
     update.apply();
+    REQUIRE(std::string_view(update.activationResult()) == "installing");
     auto state = store.load();
     REQUIRE(store.select(state).id == next.id);
     REQUIRE(state.confirmed.id == first.id);
@@ -236,6 +239,17 @@ TEST_CASE("Versioned update stages complete payload and never rewrites launcher 
     REQUIRE(readSmallFile(root / L"versions" / next.id.toWideCharPointer() / L"Licenses" / L"JUCE.txt") == "Fixture license");
     REQUIRE(juce::File((root / L"LightHostModern.exe").c_str()).loadFileAsString() == "stable launcher");
     REQUIRE(juce::File((root / L"user-settings.json").c_str()).loadFileAsString() == "keep");
+
+    state.previous = state.confirmed;
+    state.confirmed = state.candidate;
+    state.candidate = {};
+    store.save(state);
+    REQUIRE(std::string_view(update.activationResult()) == "completed");
+
+    // Matching only the filename would falsely confirm a different inventory.
+    state.confirmed.inventoryHash = juce::String::repeatedString("0", 64);
+    store.save(state);
+    REQUIRE(std::string_view(update.activationResult()) == "portable_rolled_back");
 }
 
 TEST_CASE("Interrupted attempt and corrupt state slots fall back to a complete version", "[update][portable]")
@@ -247,17 +261,17 @@ TEST_CASE("Interrupted attempt and corrupt state slots fall back to a complete v
     const auto root = temps.directory();
     const auto first = layoutFixture(root, "1.2.1");
     PortableStore store(root, key.trust());
-    {
-        PortableUpdate update(key.trust());
-        update.prepare(package, forFile(package), root);
-        update.apply();
-    }
+    PortableUpdate update(key.trust());
+    update.prepare(package, forFile(package), root);
+    update.apply();
     auto state = store.load();
     state.launching = true;
     store.save(state);
+    REQUIRE(std::string_view(update.activationResult()) == "installing");
     auto recovered = store.load();
     REQUIRE(store.select(recovered).id == first.id);
     REQUIRE(recovered.candidate.empty());
+    REQUIRE(std::string_view(update.activationResult()) == "portable_rolled_back");
 
     juce::File((root / L"portable-state-0.json").c_str()).replaceWithText("{truncated");
     recovered = store.load();
@@ -266,6 +280,7 @@ TEST_CASE("Interrupted attempt and corrupt state slots fall back to a complete v
     juce::File((root / L"portable-state-1.json").c_str()).replaceWithText("{truncated");
     recovered = store.load();
     REQUIRE(store.select(recovered).id == first.id);
+    REQUIRE(std::string_view(update.activationResult()) == "installing");
 }
 
 TEST_CASE("Tampered candidate, downgrade and failed descriptor write preserve confirmed payload", "[update][portable]")

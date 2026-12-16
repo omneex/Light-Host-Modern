@@ -281,6 +281,19 @@ TestFormat& installFormat(AudioEngine& engine)
     engine.getFormatManager().addFormat(std::move(format));
     return installed;
 }
+
+String operate(AudioEngine& engine, const String& action, const String& id = {}, const String& name = {}, bool discard = false)
+{
+    const auto state = engine.getOperatingState();
+    var request(new DynamicObject());
+    request.getDynamicObject()->setProperty("action", action);
+    request.getDynamicObject()->setProperty("id", id);
+    request.getDynamicObject()->setProperty("name", name);
+    request.getDynamicObject()->setProperty("discard", discard);
+    request.getDynamicObject()->setProperty("profileId", state["activeProfile"]);
+    request.getDynamicObject()->setProperty("generation", state["generation"]);
+    return engine.handleOperatingCommand(request);
+}
 }
 
 ApplicationProperties& getAppProperties() { return *properties; }
@@ -532,4 +545,80 @@ TEST_CASE("a dirty notification during in-process capture makes flush incomplete
     restored->loadActivePlugins();
     REQUIRE(format.instance != nullptr);
     REQUIRE(format.instance->getGain() == newestGain);
+}
+
+TEST_CASE("Profile switching sees an in-process edit before the watchdog runs", "[plugin-autosave][unit]")
+{
+    ScopedTestProfile profile("lhm-immediate-profile-edit-");
+    auto engine = std::make_unique<AudioEngine>(false, true);
+    auto& format = installFormat(*engine);
+    engine->getKnownPluginList().addType(fixtureDescription());
+    REQUIRE(engine->addKnownPluginByIndex(0));
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(operate(*engine, "create", {}, "Audio profile").isEmpty());
+    const auto profileId = engine->getOperatingState()["activeProfile"].toString();
+    const auto defaultId = lightHostModern::OperatingProfiles::defaultId("list");
+    REQUIRE_FALSE(static_cast<bool>(engine->getOperatingState()["dirty"]));
+
+    format.instance->editGain(4);
+    REQUIRE(static_cast<bool>(engine->getOperatingState()["dirty"]));
+    REQUIRE(operate(*engine, "activate", defaultId).contains("Save or discard"));
+    REQUIRE(engine->getOperatingState()["activeProfile"].toString() == profileId);
+    REQUIRE(format.instance->getGain() == 4);
+
+    REQUIRE(operate(*engine, "activate", defaultId, {}, true).isEmpty());
+    REQUIRE(operate(*engine, "activate", profileId).isEmpty());
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(format.instance->getGain() == 1);
+    REQUIRE_FALSE(static_cast<bool>(engine->getOperatingState()["dirty"]));
+}
+
+TEST_CASE("Operations that copy live plugin state reject a capture interrupted by an edit", "[plugin-autosave][unit]")
+{
+    ScopedTestProfile profile("lhm-interrupted-profile-capture-");
+    auto engine = std::make_unique<AudioEngine>(false, true);
+    auto& format = installFormat(*engine);
+    engine->getKnownPluginList().addType(fixtureDescription());
+    REQUIRE(engine->addKnownPluginByIndex(0));
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(operate(*engine, "create", {}, "Original").isEmpty());
+    const auto before = engine->getOperatingState();
+    const auto profileId = before["activeProfile"].toString();
+    const auto profilesBefore = JSON::toString(before["profiles"], true);
+
+    format.instance->staleCaptureGain = 2;
+    format.instance->dirtyTargetGain = 4;
+    format.instance->captureMode = SlowStatePlugin::CaptureMode::dirtyDuringCapture;
+
+    for (const auto* action : {"save", "overwrite", "create"}) {
+        CAPTURE(action);
+        const auto error = operate(*engine, action, profileId, "Replacement");
+        REQUIRE(error.contains("latest plugin settings"));
+        const auto state = engine->getOperatingState();
+        REQUIRE(state["activeProfile"].toString() == profileId);
+        REQUIRE(JSON::toString(state["profiles"], true) == profilesBefore);
+        REQUIRE(static_cast<bool>(state["dirty"]));
+    }
+
+    PluginInstanceId duplicateId;
+    REQUIRE(engine->duplicatePlugin(0, duplicateId).contains("latest plugin settings"));
+    REQUIRE(duplicateId.isEmpty());
+    REQUIRE(engine->getPluginInstances().size() == 1);
+
+    var request(new DynamicObject());
+    const auto current = engine->getOperatingState();
+    request.getDynamicObject()->setProperty("action", "isolation");
+    request.getDynamicObject()->setProperty("id", engine->getPluginInstances().front().id);
+    request.getDynamicObject()->setProperty("enabled", true);
+    request.getDynamicObject()->setProperty("profileId", profileId);
+    request.getDynamicObject()->setProperty("generation", current["generation"]);
+    REQUIRE(engine->handleOperatingCommand(request).contains("current plugin settings"));
+    REQUIRE_FALSE(engine->getPluginInstances().front().isolated);
+
+    format.instance->captureMode = SlowStatePlugin::CaptureMode::normal;
+    REQUIRE(operate(*engine, "save", profileId, "Original").isEmpty());
+    REQUIRE_FALSE(static_cast<bool>(engine->getOperatingState()["dirty"]));
+    REQUIRE(operate(*engine, "activate", profileId).isEmpty());
+    REQUIRE(format.instance != nullptr);
+    REQUIRE(format.instance->getGain() == 4);
 }
