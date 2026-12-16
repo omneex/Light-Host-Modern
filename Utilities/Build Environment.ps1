@@ -25,7 +25,8 @@ function Get-LocalDependencyArguments {
         @('LIGHTHOST_JUCE_DIR', 'juce-8.0.13', 'CMakeLists.txt'),
         @('LIGHTHOST_VST3_SDK_DIR', 'vst3sdk-3.8.0', 'CMakeLists.txt'),
         @('LIGHTHOST_ASIO_SDK_DIR', 'asio-sdk', 'common\asio.h'),
-        @('FETCHCONTENT_SOURCE_DIR_XAYMAR_VST2SDK', 'xaymar-vst2sdk-0.4.0', 'include\vst.h')
+        @('FETCHCONTENT_SOURCE_DIR_XAYMAR_VST2SDK', 'xaymar-vst2sdk-0.4.0', 'include\vst.h'),
+        @('LIGHTHOST_CATCH2_DIR', 'catch2-3.8.1', 'CMakeLists.txt')
     )
     foreach ($entry in $entries) {
         $directory = Join-Path $projectRoot ('out\deps\' + $entry[1])

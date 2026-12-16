@@ -49,13 +49,12 @@ public:
     std::string lastError;
     std::string applicationState;
     std::filesystem::path applicationLog;
-    winrt::Windows::Foundation::IAsyncAction loadApplicationResultAsync()
+    winrt::Windows::Foundation::IAsyncAction loadApplicationResultAsync(RuntimeProfile profile = RuntimeProfile::current())
     {
         auto lifetime = shared_from_this(); winrt::apartment_context ui;
         co_await winrt::resume_background();
         std::string state; std::filesystem::path resultPath;
         std::filesystem::file_time_type newest = (std::filesystem::file_time_type::min)();
-        const auto& profile = RuntimeProfile::current();
         const auto parent = profile.test ? profile.directory / L"Temp" / L"Updates"
             : profile.uiSettings().parent_path() / L"Temp" / L"Updates";
         update::pruneUpdateCache(parent);
@@ -65,25 +64,35 @@ public:
             // Directory enumeration order is unspecified. Inspect each bounded
             // report so old operation folders cannot hide the newest result.
             const auto file = entry.path() / L"update-result.json";
-            if (!std::filesystem::is_regular_file(file, error) || std::filesystem::file_size(file, error) > 65536) continue;
             const auto changed = std::filesystem::last_write_time(file, error);
             if (error || changed <= newest) continue;
-            std::ifstream stream(file, std::ios::binary);
-            const auto result = ipc::extractString(std::string(std::istreambuf_iterator<char>(stream), {}), "state");
-            if (result != "completed" && result != "restart_required" && result != "cancelled" && result != "shutdown_timeout"
-                && result != "installer_start_failed" && result != "install_failed" && result != "installing"
-                && result != "update_apply_failed" && result != "rollback_failed" && result != "restart_launch_failed") continue;
+            const auto result = readApplicationState(file);
+            if (result.empty()) continue;
             newest = changed; state = result; resultPath = file;
+        }
+        if (state == "portable_pending")
+        {
+            // The new host can open its UI before the stable launcher exits
+            // and the helper records confirmation or rollback.
+            const auto deadline = GetTickCount64() + 46000;
+            while (state == "portable_pending" && GetTickCount64() < deadline)
+            {
+                const bool active = applicationHelperIsActive(resultPath.parent_path());
+                const auto result = readApplicationState(resultPath);
+                if (!result.empty()) state = result;
+                if (!active || state != "portable_pending") break;
+                co_await winrt::resume_after(std::chrono::milliseconds(100));
+            }
         }
         co_await ui;
         applicationState = std::move(state); applicationLog = std::move(resultPath);
     }
-    bool portable() const { return latest.artifact.distribution == update::Distribution::portable; }
     std::shared_ptr<const ipc::PipePeer> updatePeer() const { return packageAuthority ? packageAuthority->peer : nullptr; }
     void cancel()
     {
         cancelled.store(true, std::memory_order_relaxed);
         const std::lock_guard<std::mutex> guard(eventMutex);
+        if (const auto check = checkCancellation.lock()) check->store(true, std::memory_order_relaxed);
         if (cancelEvent && !committed) SetEvent(cancelEvent.value);
     }
     winrt::Windows::Foundation::IAsyncAction cancelAndWaitAsync()
@@ -102,7 +111,14 @@ public:
         std::string session, std::shared_ptr<const ipc::PipePeer> peer, CheckEnvironment environment)
     {
         auto lifetime = shared_from_this(); winrt::apartment_context ui;
+        const auto cancellation = std::make_shared<std::atomic<bool>>(false);
+        {
+            const std::lock_guard<std::mutex> guard(eventMutex);
+            update::require(checkCancellation.expired(), "operation_conflict");
+            checkCancellation = cancellation;
+        }
         co_await winrt::resume_background();
+        update::checkCancelled(*cancellation);
         std::unique_ptr<update::Input> source;
         const auto& profile = environment.profile;
         const auto testMetadata = !environment.metadataFile.empty() ? environment.metadataFile
@@ -114,7 +130,7 @@ public:
         std::string body; std::array<char, 16384> buffer{};
         for (;;)
         {
-            update::checkCancelled(cancelled);
+            update::checkCancelled(*cancellation);
             const auto count = source->read(buffer.data(), buffer.size()); if (!count) break;
             update::require(count <= 4 * 1024 * 1024 - body.size(), "metadata_invalid"); body.append(buffer.data(), count);
         }
@@ -185,11 +201,16 @@ public:
                     update::require(distribution!=update::Distribution::portable||update::portableDurabilitySupported(paths.portableRoot),"filesystem_unsupported");
                     auto expectedHelperDigest = update::trustedHelperDigest(paths);
                     auto fetch=[&](const wchar_t* name,size_t limit) {
+                        update::checkCancelled(*cancellation);
                         std::string data;const auto base=L"https://github.com/heide-oficial/Light-Host-Modern/releases/download/"+candidate.version+L"/";
                         std::unique_ptr<update::Input> input;
                         if(fixture){update::require(!fixtureSource.empty(),"metadata_invalid");input=std::make_unique<update::FileInput>(fixtureSource.parent_path()/name);}
                         else input=std::make_unique<update::HttpInput>(base+name);
-                        std::array<char,16384> chunk{};while(auto count=input->read(chunk.data(),chunk.size())) {
+                        std::array<char,16384> chunk{};
+                        for (;;) {
+                            update::checkCancelled(*cancellation);
+                            const auto count = input->read(chunk.data(), chunk.size());
+                            if (!count) break;
                             update::require(count<=limit-data.size(),"metadata_invalid");data.append(chunk.data(),count);
                         }return data;
                     };
@@ -220,7 +241,9 @@ public:
                 authority.reset();
             }
         }
+        update::checkCancelled(*cancellation);
         co_await ui;
+        update::checkCancelled(*cancellation);
         availableAuthority = std::move(authority);
         localFixture = fixtureSource; localFixtureDelay = fixtureDelay;
         latest = std::move(candidate);
@@ -329,6 +352,7 @@ public:
     void armUpdate()
     {
         const std::lock_guard<std::mutex> guard(eventMutex);
+        update::checkCancelled(cancelled);
         update::windowsCheck(bool(armEvent) && SetEvent(armEvent.value), "helper_start_failed"); committed = true;
     }
     void abortUpdate()
@@ -337,14 +361,49 @@ public:
         committed = false;
         if(cancelEvent) SetEvent(cancelEvent.value);
     }
-    void showPortablePackage() const
-    {
-        update::require(portable() && !validatedPackage.empty(), "package_unavailable");
-        const auto arguments = L"/select," + update::quoteArgument(validatedPackage.wstring());
-        const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL));
-        update::require(result > 32, "package_unavailable");
-    }
 private:
+    static std::string readApplicationState(const std::filesystem::path& path)
+    {
+        // Allow atomic replacement while we read the previous complete report.
+        const update::Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        LARGE_INTEGER size{};
+        if (!file || !GetFileSizeEx(file.value, &size) || size.QuadPart <= 0 || size.QuadPart > 65536) return {};
+        std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+        DWORD read = 0;
+        if (!ReadFile(file.value, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr)
+            || read != bytes.size()) return {};
+        try
+        {
+            const auto report = ipc::parseObject(bytes);
+            auto state = winrt::to_string(report.GetNamedString(L"state", L""));
+            if (state == "validated" || state == "ready") return {};
+            if (report.GetNamedString(L"phase", L"") == L"apply")
+            {
+                if (report.HasKey(L"portableCandidate"))
+                {
+                    if (state == "installing") return "portable_pending";
+                    if (state == "update_apply_failed" && report.GetNamedString(L"detail", L"") == L"portable_rolled_back")
+                        return "portable_rolled_back";
+                }
+                return state;
+            }
+            // Earlier helpers did not identify the phase. Only recognize
+            // states that identify an apply result in their report format.
+            if (state == "completed" || state == "restart_required" || state == "cancelled" || state == "shutdown_timeout"
+                || state == "installer_start_failed" || state == "install_failed" || state == "installing"
+                || state == "update_apply_failed" || state == "rollback_failed" || state == "restart_launch_failed"
+                || state == "restart_location_unknown") return state;
+        }
+        catch (...) {}
+        return {};
+    }
+    static bool applicationHelperIsActive(const std::filesystem::path& operation)
+    {
+        const update::Handle probe(CreateFileW((operation / L".helper-active").c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        return !probe && GetLastError() == ERROR_SHARING_VIOLATION;
+    }
     struct FixtureInput final : update::Input
     {
         update::FileInput input; unsigned delay;
@@ -364,6 +423,7 @@ private:
     update::Handle helper, armEvent, cancelEvent, cacheLease;
     std::wstring eventBase;
     std::mutex eventMutex;
+    std::weak_ptr<std::atomic<bool>> checkCancellation;
     bool committed = false;
     std::string readResult() const
     {

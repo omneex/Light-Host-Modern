@@ -1,6 +1,8 @@
 #include "GuardedAudioDeviceManager.h"
-#include <iostream>
+#include <catch2/catch_test_macros.hpp>
 
+namespace
+{
 class SimulatedType final : public juce::AudioIODeviceType
 {
 public:
@@ -32,41 +34,46 @@ public:
             }));
     }
 };
-
-static void require(bool condition, const char* message)
-{
-    if (!condition) throw std::runtime_error(message);
 }
-int main()
-{
-    try
-    {
-        SimulatedManager manager;
-        auto* type = manager.getAvailableDeviceTypes()[0];
-        require(type->getDeviceNames(false).contains("Blocked"), "blocked devices must remain visible in Settings");
-        require(type->getDefaultDeviceIndex(false) == 1, "default selection must skip blocked devices");
-        require(!type->createDevice("Blocked", "Allowed") && manager.attempts == 0, "blocked output must not reach driver");
-        require(!type->createDevice("Allowed", "Blocked") && manager.attempts == 0, "blocked input must not reach driver");
-        type->createDevice("Allowed", "Allowed");
-        require(manager.attempts == 1, "allowed pair must delegate exactly once");
-        manager.allBlocked = true;
-        require(type->getDefaultDeviceIndex(false) == -1, "no permitted default must remain None");
-        type->createDevice("Allowed", "Allowed");
-        require(manager.attempts == 1, "updated policy must apply at creation time");
 
-        juce::XmlElement state("DEVICESETUP");
-        state.setAttribute("deviceType", "Simulated");
-        state.setAttribute("audioInputDeviceName", "Blocked");
-        state.setAttribute("audioOutputDeviceName", "Blocked");
-        manager.initialise(2, 2, &state, true);
-        manager.restartLastAudioDevice();
-        require(manager.attempts == 1, "JUCE restore, fallback and restart must not reach a prohibited driver");
-        manager.allBlocked = false;
-        state.setAttribute("audioInputDeviceName", "Allowed");
-        state.setAttribute("audioOutputDeviceName", "Allowed");
-        manager.initialise(2, 2, &state, false);
-        require(manager.attempts == 2, "explicit retry after re-enabling must reach driver");
-        std::cout << "Device policy regressions passed\n";
-    }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+TEST_CASE("GuardedAudioDeviceType keeps blocked devices visible, skips blocked defaults, and enforces live policy",
+    "[device-policy][unit]")
+{
+    SimulatedManager manager;
+    auto* type = manager.getAvailableDeviceTypes()[0];
+    REQUIRE(type->getDeviceNames(false).contains("Blocked"));
+    REQUIRE(type->getDefaultDeviceIndex(false) == 1);
+    REQUIRE(type->createDevice("Blocked", "Allowed") == nullptr);
+    REQUIRE(manager.attempts == 0);
+    REQUIRE(type->createDevice("Allowed", "Blocked") == nullptr);
+    REQUIRE(manager.attempts == 0);
+
+    type->createDevice("Allowed", "Allowed");
+    REQUIRE(manager.attempts == 1);
+
+    manager.allBlocked = true;
+    REQUIRE(type->getDefaultDeviceIndex(false) == -1);
+    type->createDevice("Allowed", "Allowed");
+    REQUIRE(manager.attempts == 1);
+}
+
+TEST_CASE("AudioDeviceManager restore, fallback, and restart never reach prohibited drivers and allow explicit retry",
+    "[device-policy][unit]")
+{
+    SimulatedManager manager;
+    manager.allBlocked = true;
+
+    juce::XmlElement state("DEVICESETUP");
+    state.setAttribute("deviceType", "Simulated");
+    state.setAttribute("audioInputDeviceName", "Blocked");
+    state.setAttribute("audioOutputDeviceName", "Blocked");
+    manager.initialise(2, 2, &state, true);
+    manager.restartLastAudioDevice();
+    REQUIRE(manager.attempts == 0);
+
+    manager.allBlocked = false;
+    state.setAttribute("audioInputDeviceName", "Allowed");
+    state.setAttribute("audioOutputDeviceName", "Allowed");
+    manager.initialise(2, 2, &state, false);
+    REQUIRE(manager.attempts == 1);
 }

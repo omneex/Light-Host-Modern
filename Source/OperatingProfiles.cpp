@@ -67,14 +67,13 @@ void AudioEngine::initializeOperatingProfiles()
         if (const auto* profile = operatingProfiles->find(selected); profile && profile->session.mode == targetMode)
         {
             instances = profile->session;
-            hostProcessor.setGlobalMuted(profile->muted); hostProcessor.setGlobalBypassed(profile->bypassed);
         }
         else { instances = {}; instances.mode = targetMode; if (targetMode == "chain") instances.graph = lightHostModern::RoutingGraph::empty(); }
     }
     if (!operatingProfiles->find(instances.profileId)) instances.profileId = lightHostModern::OperatingProfiles::defaultId(instances.mode);
     operatingMode = instances.mode; // The running mode is immutable until restart.
     if (const auto* current = operatingProfiles->find(instances.profileId))
-    { hostProcessor.setGlobalMuted(current->muted); hostProcessor.setGlobalBypassed(current->bypassed); }
+        hostProcessor.restoreGlobalControls(current->muted, current->bypassed);
     settings->setValue("operatingMode", operatingMode);
     settings->removeValue("pendingOperatingMode"); settings->removeValue("pendingOperatingProfile");
     settings->setValue("lastOperatingProfile_" + operatingMode, instances.profileId);
@@ -138,12 +137,25 @@ bool AudioEngine::profileHasChanges() const
     if (contentDigest(saved->session) != currentProfileDigest() || saved->muted != isGlobalMuted() || saved->bypassed != isGlobalBypassed()) return true;
     if (saved->includeAudio && (saved->monoInput != isMonoInputs() || saved->monoOutput != isMonoOutput()
         || saved->audioXml != JSON::toString(deviceController.selectionState()["configured"], true))) return true;
-    return stateCaptureDue > 0 || !pendingStateCaptures.empty();
+    if (!pendingStateCaptures.empty()) return true;
+    if (const auto snapshot = hostProcessor.getActiveSnapshot())
+        for (const auto& slot : snapshot->slots)
+            if (slot && slot->stateDirty.load()) return true;
+    return std::any_of(isolatedPlugins.begin(), isolatedPlugins.end(), [](const auto& entry) {
+        return entry.second->hasUncapturedState();
+    });
 }
 
-lightHostModern::OperatingProfile AudioEngine::captureProfile(const String& name, bool includeAudio, const String& description)
+String AudioEngine::captureProfileSettings()
 {
-    savePluginStates();
+    const bool complete = capturePluginStates(StateCaptureMode::all);
+    if (!stateCaptureFailures.isEmpty()) return "Some plugin settings could not be captured. The profile was not saved.";
+    if (!complete) return "The latest plugin settings could not be captured. Try saving the profile again.";
+    return {};
+}
+
+lightHostModern::OperatingProfile AudioEngine::captureProfile(const String& name, bool includeAudio, const String& description) const
+{
     lightHostModern::OperatingProfile p; p.id = Uuid().toString(); p.name = name; p.description = description;
     p.created = p.modified = Time::getCurrentTime().toISO8601(true); p.includeAudio = includeAudio;
     p.session = instances; p.session.profileId = p.id;
@@ -164,8 +176,10 @@ void AudioEngine::applyProfile(const lightHostModern::OperatingProfile& profile)
     hostProcessor.publishSnapshot(nullptr);
     isolatedPlugins.clear(); isolatedCaptures.clear();
     ++operatingGeneration; pendingStateCaptures.clear(); stateCaptureDue = 0;
+    stateCaptureFailures.clear();
     inProcessCaptureDeferred = false;
     instances = profile.session;
+    hostProcessor.restoreGlobalControls(profile.muted, profile.bypassed);
     if (profile.includeAudio)
     {
         auto audio = lightHostModern::parseBoundedJson(profile.audioXml);
@@ -174,7 +188,6 @@ void AudioEngine::applyProfile(const lightHostModern::OperatingProfile& profile)
         if (lightHostModern::audioSelection::parse(audio, selection)) deviceController.restoreProfileConfiguration(selection);
         setMonoInputs(profile.monoInput); setMonoOutput(profile.monoOutput);
     }
-    hostProcessor.setGlobalMuted(profile.muted); hostProcessor.setGlobalBypassed(profile.bypassed);
     routingUndo.clear(); routingRedo.clear();
     loadActivePlugins(); saveActivePluginList();
     getAppProperties().getUserSettings()->setValue("lastOperatingProfile_" + operatingMode, instances.profileId);
@@ -304,8 +317,10 @@ String AudioEngine::handleOperatingCommand(const var& request)
     if (action == "overwrite") {
         const auto* original = operatingProfiles->find(id);
         if (!original || original->session.mode != operatingMode) return "Choose a profile in the current mode.";
+        if (const auto error = captureProfileSettings(); error.isNotEmpty()) return error;
+        original = operatingProfiles->find(id);
+        if (!original) return "This profile no longer exists.";
         auto replacement = captureProfile(original->name, original->includeAudio, original->description);
-        if (!stateCaptureFailures.isEmpty()) return "Some plugin settings could not be captured. The previous profile was preserved.";
         replacement.id = id; replacement.created = original->created; replacement.session.profileId = id;
         auto next = operatingProfiles->profiles; for (auto& p : next) if (p.id == id) p = replacement;
         if (!operatingProfiles->commit(std::move(next))) return operatingProfiles->error;
@@ -336,8 +351,10 @@ String AudioEngine::handleOperatingCommand(const var& request)
         if (action == "save" || action == "create")
         {
             if (action == "save" && id != instances.profileId) return "Activate the profile before saving its setup.";
+            if (const auto error = captureProfileSettings(); error.isNotEmpty()) return error;
+            original = operatingProfiles->find(id);
+            if (action == "save" && !original) return "This profile no longer exists.";
             p = captureProfile(name, audio, description);
-            if (!stateCaptureFailures.isEmpty()) return "Some plugin settings could not be captured. The previous profile was preserved.";
             if (action == "save") { p.id = original->id; p.created = original->created; p.session.profileId = p.id; }
         }
         else
@@ -375,12 +392,15 @@ String AudioEngine::handleOperatingCommand(const var& request)
     }
     else if (action == "activate" || action == "mode")
     {
-        if (profileHasChanges() && !static_cast<bool>(request["discard"])
-            && !(action == "mode" && request["mode"].toString() == operatingMode)) return "Save or discard the current profile changes before switching.";
         const auto* profile = operatingProfiles->find(id);
         const String mode = action == "activate" && profile ? profile->session.mode : request["mode"].toString();
         if (action == "activate" && !profile) return "This profile no longer exists.";
         if (mode != "list" && mode != "chain") return "Invalid operating mode.";
+        if (!static_cast<bool>(request["discard"]) && (action == "activate" || mode != operatingMode))
+        {
+            capturePluginStates(StateCaptureMode::isolatedResults);
+            if (profileHasChanges()) return "Save or discard the current profile changes before switching.";
+        }
         auto* settings = getAppProperties().getUserSettings();
         if (mode != operatingMode)
         {
@@ -440,16 +460,16 @@ String AudioEngine::handleOperatingCommand(const var& request)
     else if (action == "isolation")
     {
         const auto index = instances.indexOf(id); if (index < 0) return "This plugin instance no longer exists.";
-        auto& record = instances.records[static_cast<size_t>(index)];
+        const bool wasIsolated = instances.records[static_cast<size_t>(index)].isolated;
         const bool enabled = static_cast<bool>(request["enabled"]);
-        if (record.isolated == enabled) return {};
+        if (wasIsolated == enabled) return {};
         const auto worker = isolatedPlugins.find(id);
-        const bool failedWorker = record.isolated && worker != isolatedPlugins.end()
-            && (worker->second->failure().isNotEmpty() || worker->second->captureFailure().isNotEmpty());
-        if (!failedWorker) {
-            savePluginStates();
-            if (stateCaptureFailures.contains(id)) return "Save the current plugin settings before changing its execution mode.";
-        }
+        const bool failedWorker = wasIsolated && worker != isolatedPlugins.end()
+            && worker->second->failure().isNotEmpty();
+        if (!failedWorker && (!capturePluginStates(StateCaptureMode::all) || stateCaptureFailures.contains(id)))
+            return "Save the current plugin settings before changing its execution mode.";
+        const auto current = instances.indexOf(id); if (current < 0) return "This plugin instance no longer exists.";
+        auto& record = instances.records[static_cast<size_t>(current)];
         record.isolated = enabled; record.error.clear(); record.loading = "unloaded";
         isolatedPlugins.erase(id); isolatedCaptures.erase(id);
         loadActivePlugins(); saveActivePluginList();
@@ -468,7 +488,7 @@ String AudioEngine::handleOperatingCommand(const var& request)
     {
         if (!isChainMode()) return "Restart in Chain mode before editing connections.";
         if (request["revision"].toString() != String(chainVersion)) return "The chain changed. Refresh before editing it again.";
-        if (action != "graph") savePluginStates();
+        if (action != "graph") capturePluginStates(StateCaptureMode::all);
         auto previous = instances;
         const auto routingOnly = [](lightHostModern::RoutingGraph graph) {
             graph.zoom = 1; graph.panX = graph.panY = 0; graph.animate = false;

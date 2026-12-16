@@ -41,9 +41,10 @@ measurements do not replace hardware, accessibility or installer checks.
   128 nodes and 15 seconds per observation, and exercises canvas resources in an
   isolated host/UI setup. Use it for canvas rendering and minimized-state costs,
   not for audible audio latency.
-- `Tests/ProfileDigestBenchmark.ps1` compares profile inspection with small and
-  16 MiB synthetic plugin states, using the current `out/build/windows-vs2022`
-  host and plugin-instance fixture target. It writes measurements under `out`.
+- `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe "[.benchmark]"`
+  compares profile inspection with small and 16 MiB synthetic plugin states,
+  using the current host and integration fixture library. It writes measurements
+  under `out`.
 - `Tests/AnalyzeReleasePerformance.py` compares compatible baseline/current
   reports. Check device, buffer, workload, instrumentation, measurement duration
   and executable hashes before interpreting a percentage as an improvement.

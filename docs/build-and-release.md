@@ -33,7 +33,7 @@ The release script finds `tools/wix/wix.exe` and resolves its required UI
 extension. WiX/.NET are packaging tools; building the native host and WinUI does
 not require this tool installation.
 
-Default fetched dependencies are JUCE 8.0.13, Steinberg VST3 SDK `v3.8.0_build_66`, the pinned ASIO SDK revision, and Xaymar VST2 headers v0.4.0 when the `XAYMAR` provider is selected. CMake fixes their revisions or archive hash. The helpers prefer available source caches under `out/deps`; see [Licensing and corresponding source](licensing.md) for the pins and notices. The current CMake configuration resolves the selected VST2 provider even when VST2 hosting is `OFF`.
+Default fetched dependencies are JUCE 8.0.13, Steinberg VST3 SDK `v3.8.0_build_66`, the pinned ASIO SDK revision, and Xaymar VST2 headers v0.4.0 when the `XAYMAR` provider is selected. When `BUILD_TESTING=ON` (the default), CMake also fetches Catch2 `v3.8.1` (BSL-1.0, test-only and never linked into shipping binaries). CMake fixes their revisions or archive hash. The helpers prefer available source caches under `out/deps` (including `out/deps/catch2-3.8.1` for Catch2); see [Licensing and corresponding source](licensing.md) for the pins and notices. The current CMake configuration resolves the selected VST2 provider even when VST2 hosting is `OFF`.
 
 ## Build the host
 
@@ -72,6 +72,16 @@ CTest regression executables are enabled by default (`BUILD_TESTING=ON`). After 
 
 ```powershell
 ctest --test-dir out/build/windows-vs2022 -C Release --output-on-failure
+ctest --test-dir out/build/windows-vs2022 -C Release -L unit --output-on-failure
+ctest --test-dir out/build/windows-vs2022 -C Release -L integration --output-on-failure
+```
+
+The integration label runs isolated host processes. Opt-in tests are excluded from ordinary CTest discovery. Run `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe` with `[.hardware]`, `[.package]`, `[.real-plugin]`, or `[.benchmark]` to select a category. Narrow hardware filters include `[callback-measurement]`, `[hardware-validation]`, and `[isolated-audio]`. Hardware results depend on the device and system load. Set `LIGHTHOST_HARDWARE_BACKENDS` or `LIGHTHOST_ISOLATED_AUDIO_BACKENDS` to choose backends, and `LIGHTHOST_ISOLATED_AUDIO_ASIO_DEVICE` when selecting ASIO. Portable update tests use `LIGHTHOST_PORTABLE_PACKAGE_DIRECTORY` and optionally `LIGHTHOST_PORTABLE_EXPECTED_VERSION`. Set `LIGHTHOST_REAL_PLUGIN_METADATA_CACHE` to override the identity test's default cache. Output directory and other test-specific overrides are named in the corresponding `Tests/Integration` source.
+
+```powershell
+$env:LIGHTHOST_PORTABLE_PACKAGE_DIRECTORY = 'C:\packages\release'
+& '.\out\build\windows-vs2022\Release\LightHostModernIntegrationTests.exe' '[.package]'
+& '.\out\build\windows-vs2022\Release\LightHostModernIntegrationTests.exe' '[callback-measurement]'
 ```
 
 CTest covers IPC and transport, device policy/recovery, session and profile data, routing and realtime processing, scanner behavior, update validation and isolated-worker failures. Some tests start fixture worker processes or write temporary files; these are not UI automation or a real-device session. Passing CTest does not establish the results of the separate PowerShell integration, real-plugin, hardware or installer lifecycle suites. Build the full targets before running CTest; a build made only with `-ApplicationOnly` may not have current test executables.
@@ -221,6 +231,14 @@ binary bytes across toolchains or build timestamps.
 ## Application updates
 
 The native host can check for new releases and notify through Windows while the UI is closed. The WinUI shell separately retrieves release metadata for Settings. Internal downloads require a trusted signed update manifest as well as matching size, SHA-256, package identity, version and architecture. MSI updates use a helper that waits for durable session shutdown before starting Windows Installer. Portable updates stage a complete signed version and switch durable selection descriptors after shutdown; the stable launcher confirms startup or returns to a complete previous version. Old flat portables require manual migration to the launcher layout. The user can also choose a browser download. See [Update contract](update-contract.md).
+
+Run the portable updater UI suite from the repository root after a Release build, with an interactive Windows desktop and **winapp** available. Supply a newer portable ZIP, its **release-artifacts.json**, and both **update-manifest.json** and **update-manifest.sig** from the same release signed by a key trusted by the baseline.
+
+~~~powershell
+& '.\WinUI\ui-tests-updater.ps1' -PackageDirectory 'out/portable-update-v2.0.0'
+~~~
+
+The default baseline stages the local Release build with the test-only 1.9.9 helper fixture. To test a particular older release, pass its freshly extracted versioned portable directory as **-BaselineDirectory**. The suite runs its English UI checks in a disposable copy with isolated audio-disabled profiles and writes results under **out/ui-updater**.
 
 ## Repository layout
 

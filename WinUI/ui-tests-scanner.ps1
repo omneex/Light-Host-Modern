@@ -1,4 +1,4 @@
-﻿# Actual scanner, IPC/events and UI; each run owns a fresh no-audio profile.
+# Actual scanner, IPC/events and UI; each run owns a fresh no-audio profile.
 param([string]$OutputDirectory='out/ui-scanner', [switch]$KeepOpen)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\Tests\HostProtocol.ps1"
@@ -51,7 +51,7 @@ function Scenario([string]$Name,[scriptblock]$Action) {
     catch { $results.Add([pscustomobject]@{name=$Name;status='failed';error="$($_.Exception.Message)"}); throw }
 }
 try {
-    & "$(Get-TestBuildDirectory)\Release\LightHostModernPluginInstanceTests.exe" --write-ui-fixture (Join-Path $profileDirectory 'LightHostModern.settings') 3
+    & "$(Get-TestBuildDirectory)\Release\LightHostModernTestTool.exe" --write-ui-fixture (Join-Path $profileDirectory 'LightHostModern.settings') 3
     if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed.' }
     $hostProcess=Start-Process -FilePath "$(Get-TestBuildDirectory)\LightHostModern_artefacts\Release\LightHostModern.exe" -ArgumentList @("--test-profile=$name",('--profile-root="'+$profileRoot+'"')) -WindowStyle Hidden -PassThru
     $metadata=Join-Path $profileDirectory 'profile.json'

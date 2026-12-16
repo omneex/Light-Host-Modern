@@ -8,9 +8,10 @@
 void lightHostModernLog(const String& message);
 void setLightHostModernCrashContext(const String& context);
 
-PluginSlot::PluginSlot(PluginDescription descriptionIn, std::unique_ptr<AudioPluginInstance> processorIn)
+PluginSlot::PluginSlot(PluginDescription descriptionIn, std::unique_ptr<AudioPluginInstance> processorIn, bool captureInitialState)
 	: description(std::move(descriptionIn)),
-	  processor(std::move(processorIn))
+	  processor(std::move(processorIn)),
+	  stateDirty(captureInitialState)
 {
 	if (processor != nullptr)
 	{
@@ -128,6 +129,13 @@ RealtimeHostProcessor::ScopedSuspension::~ScopedSuspension()
         if (fade) owner.resumeFade.store(true);
         owner.processingSuspended.store(false);
     }
+}
+
+void RealtimeHostProcessor::restoreGlobalControls(bool mute, bool bypass)
+{
+    ScopedSuspension suspension(*this, false);
+    globalControls.restoreMute(mute);
+    globalControls.setBypassed(bypass);
 }
 
 void RealtimeHostProcessor::prepareBuffers()
