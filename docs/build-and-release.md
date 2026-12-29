@@ -20,6 +20,8 @@ ctest --preset windows-vs2022-release
 
 CTest runs isolated native unit and host integration tests. Use `ctest --preset windows-vs2022-release -L unit` or `-L integration` to narrow a run. Opt-in Catch2 cases live in `out/build/windows-vs2022/Release/LightHostModernIntegrationTests.exe`. Run `--list-tests --list-tags` there to see cases such as `[.hardware]`, `[.real-plugin]`, `[.package]` and `[.benchmark]` supported by the checkout. See [real plugin validation](real-plugin-validation.md) and [performance validation](performance-validation.md) for fixture and benchmark instructions.
 
+CMake defaults to `BUILD_TESTING=ON` and obtains the pinned Catch2 3.8.1 release for test targets. To use an existing source checkout, configure with `-DLIGHTHOST_CATCH2_DIR=C:/path/to/Catch2`.
+
 ### Isolated global-control UI check
 
 Run this from an interactive Windows desktop with `winapp` UI automation installed, after building the host and WinUI.
@@ -96,6 +98,8 @@ Extract the archive into a fresh directory, then use the documented restore, con
 ## Application updates
 
 The fork release baseline uses manual updates. Download the fork's release packages and review their verification data before installing the MSI upgrade or replacing a portable. See [GitHub releases](https://github.com/omneex/Light-Host-Modern/releases). The [update protocol](update-contract.md) describes the separate signed update feed contract.
+
+To exercise the legacy in-app updater, use a signed versioned portable fixture and the files `release-artifacts.json`, `update-manifest.json`, and `update-manifest.sig` from the same fixture. Run the opt-in native `[.package]` cases with `LIGHTHOST_PORTABLE_PACKAGE_DIRECTORY` set to that directory. On an interactive desktop with `winapp` available, run `./WinUI/ui-tests-updater.ps1 -PackageDirectory C:/path/to/fixture` from Developer PowerShell after building Release. The UI test stages a disposable legacy baseline and runs cancellation, corrupt-package rejection, window shutdown, and successful application scenarios.
 
 ## Repository layout
 

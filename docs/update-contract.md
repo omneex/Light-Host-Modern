@@ -18,3 +18,7 @@ The release workflow validates signed packages and publishes checksums for the e
 ## Isolated updater tests
 
 The host accepts local `Temp/background-release-fixture.json` metadata under an isolated profile. WinUI uses `Temp/update-fixture.json` plus a local package and signed fixture manifest when exercising the legacy updater. Isolated profiles without fixtures skip remote discovery and never post real Windows notices. The update helper restricts package application to portable isolated-profile tests. These tests cover package validation, cancellation, and the previous portable launcher behavior.
+
+Each WinUI release check has its own cancellation state. Closing the window cancels pending work. A later check starts with fresh state.
+
+After activating a legacy portable candidate, the helper waits up to 45 seconds for the launcher. It reports success when the selection records confirm the candidate's payload ID and inventory hash. A newer selection that drops the candidate records rollback. The result stays pending while confirmation is unresolved, and the reopened WinUI shell waits for a live helper to finish writing the result.

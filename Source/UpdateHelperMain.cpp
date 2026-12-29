@@ -11,11 +11,13 @@ using namespace lightHostModern::update;
 namespace
 {
 void writeResult(const std::filesystem::path& directory, const std::string& state, uint32_t code = 0,
-                 const std::string& detail = {})
+                 const std::string& detail = {}, const char* phase = "", const PayloadRef* candidate = nullptr)
 {
     juce::DynamicObject::Ptr object = new juce::DynamicObject;
     object->setProperty("state", juce::String(state)); object->setProperty("exitCode", (juce::int64)code);
     object->setProperty("detail", juce::String(detail)); object->setProperty("timestampUtc", juce::Time::getCurrentTime().toISO8601(true));
+    if (*phase) object->setProperty("phase", phase);
+    if (candidate) object->setProperty("portableCandidate", candidate->json());
     const auto bytes = juce::JSON::toString(juce::var(object.get()), true).toStdString();
     const auto temporary = directory / L"update-result.pending", target = directory / L"update-result.json";
     DeleteFileW(temporary.c_str());
@@ -59,20 +61,37 @@ public:
         DWORD code = 0; windowsCheck(GetExitCodeProcess(process.value, &code), "install_failed"); return code;
     }
     void report(const std::string& state, uint32_t code) override {
-        writeResult(operation, state, code);
+        const auto* candidate = portable && installationCompleted(state, code) ? &portableUpdate.activatedPayload() : nullptr;
+        writeResult(operation, candidate ? "installing" : state, code, {}, "apply", candidate);
         if(!installationStarted || state=="installing" || state=="rollback_failed" || !processesExited())return;
+        installationStarted = false;
         portableUpdate.releaseLock();
         auto entry=launchEntry(hostExecutable);
         if (!portable && installationCompleted(state, code)) {
             const auto root = lightHostModern::installation::productRoot(installedProduct.c_str());
-            if (root.empty()) { writeResult(operation,"restart_location_unknown",code); return; }
+            if (root.empty()) { writeResult(operation,"restart_location_unknown",code,state,"apply"); return; }
             entry = root / L"LightHostModern.exe";
         }
         auto command=quoteArgument(entry.wstring())+L" --show-ui"+lightHostModern::RuntimeProfile::current().arguments();
         STARTUPINFOW startup{sizeof(startup)};PROCESS_INFORMATION process{};
-        if(CreateProcessW(entry.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,entry.parent_path().c_str(),&startup,&process)) {
-            CloseHandle(process.hThread);CloseHandle(process.hProcess);
-        } else writeResult(operation,"restart_launch_failed",GetLastError(),state);
+        if (!CreateProcessW(entry.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,entry.parent_path().c_str(),&startup,&process))
+        {
+            const auto error = GetLastError();
+            writeResult(operation, "restart_launch_failed", error, candidate ? "installing" : state, "apply", candidate);
+            return;
+        }
+        const Handle launcher(process.hProcess), thread(process.hThread);
+        if (candidate)
+        {
+            // The stable launcher owns readiness and rollback. Reopening it
+            // only starts the attempt, even if CreateProcessW succeeds.
+            WaitForSingleObject(launcher.value, 45000);
+            const std::string result = portableUpdate.activationResult();
+            if (result == "portable_rolled_back")
+                writeResult(operation, "update_apply_failed", code, result, "apply", candidate);
+            else if (result == "completed")
+                writeResult(operation, result, code, {}, "apply", candidate);
+        }
     }
 };
 }

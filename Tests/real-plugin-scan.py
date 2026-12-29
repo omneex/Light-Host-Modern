@@ -28,10 +28,10 @@ def main():
     parser.add_argument("--formats", nargs="+", choices=("VST", "VST3"), default=["VST", "VST3"])
     args = parser.parse_args()
     build = args.build_dir.resolve()
-    runner = build / "Release/LightHostModernScanControllerTests.exe"
+    runner = build / "Release/LightHostModernTestTool.exe"
     scanner = build / "LightHostModern_artefacts/Release/LightHostModernScanner.exe"
     if not runner.is_file() or not scanner.is_file():
-        raise RuntimeError("Build scanner and controller tests in Release first")
+        raise RuntimeError("Build scanner and test tool in Release first")
     root = REPO / "out/real-plugin-test"
     root.mkdir(parents=True, exist_ok=True)
     archive = root / "dragonfly-reverb-3.2.10-win64.zip"

@@ -13,6 +13,7 @@ class PortableUpdate
     PayloadRef candidate;
     Handle lease;
     UpdateTrust trust;
+    uint64_t activationSequence = 0;
     void cleanAbandonedWork() noexcept {
         // Called only while holding the installation's update lock. A live
         // preparer cannot share that lock, including after an interrupted run.
@@ -107,6 +108,7 @@ public:
         const std::function<bool()>& cancelled=[] {return false;})
     {
         candidate = {};
+        activationSequence = 0;
         require(artifact.distribution==Distribution::portable,"distribution_mismatch");
         root=extendedFilePath(destination);noReparsePath(root);
         require(std::filesystem::is_regular_file(root/L"portable-layout.json"),"portable_migration_required");
@@ -147,8 +149,29 @@ public:
     }
     void apply(const std::function<void(size_t)>& checkpoint={}) {
         require(bool(lease)&&!candidate.empty(),"package_incomplete");
-        if(checkpoint)checkpoint(0);PortableStore(root,trust).activate(candidate);if(checkpoint)checkpoint(1);
+        if (checkpoint) checkpoint(0);
+        activationSequence = PortableStore(root, trust).activate(candidate);
+        if (checkpoint) checkpoint(1);
         lease.reset();
+    }
+    const PayloadRef& activatedPayload() const { return candidate; }
+    const char* activationResult() const
+    {
+        try
+        {
+            const auto state = PortableStore(root, trust).load();
+            const auto matches = [&](const PayloadRef& payload) {
+                return payload.id == candidate.id && payload.inventoryHash == candidate.inventoryHash;
+            };
+            if (activationSequence && state.sequence > activationSequence)
+            {
+                if (matches(state.confirmed)) return "completed";
+                if (!matches(state.candidate)) return "portable_rolled_back";
+            }
+        }
+        catch (...) {}
+        // Keep the old shell's recognized state for an unresolved launch.
+        return "installing";
     }
 };
 }

@@ -138,7 +138,7 @@ public:
 
 	void addPluginFromMenuId(int menuId);
 	bool addKnownPluginByIndex(int sortedIndex, PluginInstanceId* createdId = nullptr);
-	void duplicatePlugin(int sortedIndex, PluginInstanceId* createdId = nullptr);
+	String duplicatePlugin(int sortedIndex, PluginInstanceId& createdId);
 	int removeKnownPluginByIndex(int sortedIndex);
 	int clearKnownPlugins();
 	void openKnownPluginLocation(int sortedIndex) const;
@@ -154,7 +154,6 @@ public:
 	bool isDiagnosticsEnabled() const { return lightHostModern::diagnosticsCollectionEnabled.load(); }
 	void setDiagnosticsEnabled(bool enabled);
 	void deletePluginStates();
-	void savePluginStates(bool captureAll = true);
 	void saveAudioDeviceState();
 	void flushPendingSaves();
 	void removePluginsLackingInputOutput();
@@ -175,13 +174,13 @@ public:
     bool isChainMode() const { return operatingMode == "chain"; }
 
 private:
-    enum class StateCaptureMode { all, pending, deferredInProcess };
+    enum class StateCaptureMode { all, pending, deferredInProcess, isolatedResults };
     bool capturePluginStates(StateCaptureMode mode);
     void pollIsolatedPlugins();
     size_t isolatedCaptureBudget(const PluginInstanceId&) const;
     std::map<PluginInstanceId, std::shared_ptr<lightHostModern::IsolatedPluginSession>> isolatedPlugins;
     struct IsolatedCapture {
-        uint64_t ticket = 0, revision = 0, generation = 0;
+        uint64_t ticket = 0, generation = 0;
         std::weak_ptr<lightHostModern::IsolatedPluginSession> session;
         std::weak_ptr<PluginSlot> slot;
     };
@@ -190,7 +189,8 @@ private:
     void initializeOperatingProfiles();
     void synchronizeGraph(ChainSnapshot&);
     void applyProfile(const lightHostModern::OperatingProfile&);
-    lightHostModern::OperatingProfile captureProfile(const String& name, bool includeAudio, const String& description);
+    lightHostModern::OperatingProfile captureProfile(const String& name, bool includeAudio, const String& description) const;
+    String captureProfileSettings();
     String currentProfileDigest() const;
     bool profileHasChanges() const;
     std::unique_ptr<lightHostModern::OperatingProfiles> operatingProfiles;

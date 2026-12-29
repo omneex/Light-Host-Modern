@@ -48,6 +48,8 @@ public:
     bool captureFinished(uint64_t ticket) const;
     CaptureResult captureResult() const;
     uint64_t stateRevision() const;
+    bool hasUncapturedState() const; // message thread
+    void acknowledgeCapturedRevision(uint64_t revision); // message thread, after accepting the captured state
     juce::String captureFailure() const;
     juce::String capturedState() const;
     bool poll(); // main thread; updates latency and host listener, returns status change

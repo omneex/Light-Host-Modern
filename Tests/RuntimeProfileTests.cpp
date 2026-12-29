@@ -1,35 +1,44 @@
 #include "RuntimeProfile.h"
-#include "ScenarioRunner.h"
+#include <catch2/catch_test_macros.hpp>
+#include <exception>
+#include <string>
+#include <vector>
 
-int main()
+TEST_CASE("RuntimeProfile defaults to production paths and respects explicit no-audio", "[runtime-profile][unit]")
 {
     using lightHostModern::RuntimeProfile;
-    using scenarios::require;
-    scenarios::Runner runner;
-    runner.run("production paths and explicit no-audio", [] {
-        require(!RuntimeProfile::parse({}, L"C:\\Local").test, "Production changed");
-        require(!RuntimeProfile::parse({}, L"C:\\Local").noAudio, "Production audio changed");
-        require(RuntimeProfile::parse({L"--no-audio"}, L"C:\\Local").noAudio, "No-audio ignored");
-    });
-    runner.run("host and UI agree across argument syntax and working directory", [] {
-        const auto host = RuntimeProfile::parse({L"--test-profile=audio", L"--profile-root=C:\\Tests"}, L"C:\\Local");
-        const auto ui = RuntimeProfile::parse({L"--test-profile", L"audio", L"--profile-root", L"C:\\Tests"}, L"C:\\Other");
-        require(host.noAudio && host.test, "Test audio opened automatically");
-        require(host.key == ui.key && host.pipeName() == ui.pipeName(), "Profile identity differs");
-        require(host.uiSettings() == ui.uiSettings(), "Preferences differ");
-        const auto other = RuntimeProfile::parse({L"--test-profile=audio", L"--profile-root=C:\\Other"}, L"C:\\Local");
-        require(host.key != other.key && host.windowTitle() != other.windowTitle(), "Profiles collide");
-    });
-    runner.run("malformed profiles cannot fall back to production", [] {
-        for (const auto& args : std::vector<std::vector<std::wstring>>{
-            {L"--test-profile"}, {L"--test-profile="}, {L"--test-profile=../main"},
-            {L"--profile-root=C:\\Tests"}, {L"--test-profile=ok", L"--profile-root=relative"},
-            {L"--test-profile=ok", L"--test-profile=other"}})
-        {
-            bool rejected = false;
-            try { RuntimeProfile::parse(args, L"C:\\Local"); } catch (const std::exception&) { rejected = true; }
-            require(rejected, "Invalid profile was accepted");
-        }
-    });
-    return runner.result();
+
+    REQUIRE_FALSE(RuntimeProfile::parse({}, L"C:\\Local").test);
+    REQUIRE_FALSE(RuntimeProfile::parse({}, L"C:\\Local").noAudio);
+    REQUIRE(RuntimeProfile::parse({L"--no-audio"}, L"C:\\Local").noAudio);
+}
+
+TEST_CASE("RuntimeProfile agrees between host and UI across argument syntax and working directory", "[runtime-profile][unit]")
+{
+    using lightHostModern::RuntimeProfile;
+
+    const auto host = RuntimeProfile::parse({L"--test-profile=audio", L"--profile-root=C:\\Tests"}, L"C:\\Local");
+    const auto ui = RuntimeProfile::parse({L"--test-profile", L"audio", L"--profile-root", L"C:\\Tests"}, L"C:\\Other");
+    REQUIRE(host.noAudio);
+    REQUIRE(host.test);
+    REQUIRE(host.key == ui.key);
+    REQUIRE(host.pipeName() == ui.pipeName());
+    REQUIRE(host.uiSettings() == ui.uiSettings());
+
+    const auto other = RuntimeProfile::parse({L"--test-profile=audio", L"--profile-root=C:\\Other"}, L"C:\\Local");
+    REQUIRE(host.key != other.key);
+    REQUIRE(host.windowTitle() != other.windowTitle());
+}
+
+TEST_CASE("RuntimeProfile rejects malformed test-profile arguments without falling back to production", "[runtime-profile][unit]")
+{
+    using lightHostModern::RuntimeProfile;
+
+    for (const auto& args : std::vector<std::vector<std::wstring>>{
+        {L"--test-profile"}, {L"--test-profile="}, {L"--test-profile=../main"},
+        {L"--profile-root=C:\\Tests"}, {L"--test-profile=ok", L"--profile-root=relative"},
+        {L"--test-profile=ok", L"--test-profile=other"}})
+    {
+        REQUIRE_THROWS_AS(RuntimeProfile::parse(args, L"C:\\Local"), std::exception);
+    }
 }

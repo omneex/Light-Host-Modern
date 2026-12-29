@@ -1,4 +1,4 @@
-﻿param([int[]]$Counts = @(100,500,1000), [string]$OutputDirectory = 'out/ui-large-lists', [string]$ProcessorCache='')
+param([int[]]$Counts = @(100,500,1000), [string]$OutputDirectory = 'out/ui-large-lists', [string]$ProcessorCache='')
 $ErrorActionPreference='Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 . "$repo\Tests\HostProtocol.ps1"
@@ -18,7 +18,7 @@ foreach ($count in $Counts) {
     try {
         $fixtureArguments=@('--write-ui-fixture',(Join-Path $profile 'LightHostModern.settings'),$count)
         if ($ProcessorCache) { $fixtureArguments=@('--write-loaded-ui-fixture',(Join-Path $profile 'LightHostModern.settings'),$count,$ProcessorCache) }
-        & "$(Get-TestBuildDirectory)\Release\LightHostModernPluginInstanceTests.exe" @fixtureArguments
+        & "$(Get-TestBuildDirectory)\Release\LightHostModernTestTool.exe" @fixtureArguments
         if ($LASTEXITCODE -ne 0) { throw 'Fixture generation failed.' }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $hostProcess = Start-Process -FilePath "$(Get-TestBuildDirectory)\LightHostModern_artefacts\Release\LightHostModern.exe" -ArgumentList @("--test-profile=$name", ('--profile-root="'+$root+'"')) -PassThru -WindowStyle Hidden
