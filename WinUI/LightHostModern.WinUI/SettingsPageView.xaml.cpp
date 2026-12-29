@@ -1,11 +1,16 @@
 #include "pch.h"
+#include "LightHostVersion.h"
 #include "SettingsPageView.xaml.h"
 #include "SettingsPageView.g.cpp"
 #include "MainWindow.xaml.h"
 
 namespace winrt::LightHostModernWinUI::implementation
 {
-SettingsPageView::SettingsPageView() { InitializeComponent(); }
+SettingsPageView::SettingsPageView()
+{
+    InitializeComponent();
+    AboutVersionText().Text(L"v" LIGHTHOST_VERSION_WIDE);
+}
 
 void SettingsPageView::OriginalRepositoryButton_Click(winrt::Windows::Foundation::IInspectable const& arg0, Microsoft::UI::Xaml::RoutedEventArgs const& arg1)
 {

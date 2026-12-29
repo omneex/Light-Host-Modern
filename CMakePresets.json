@@ -35,5 +35,19 @@
       "configurePreset": "windows-vs2022",
       "configuration": "Debug"
     }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-vs2022-release",
+      "displayName": "Windows VS2022 x64 Release tests",
+      "configurePreset": "windows-vs2022",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
   ]
 }

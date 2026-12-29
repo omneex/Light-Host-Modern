@@ -20,12 +20,10 @@ public static class SmokeWindow {
 '@
 $repo = (Resolve-Path "$PSScriptRoot\..").Path
 if (!$PayloadDirectory) {
-    $latest = Get-ChildItem -LiteralPath (Join-Path $repo 'dev-test') -Directory |
-        Where-Object { $_.Name -match '^LightHostModern-build-\d+$' } |
-        Sort-Object { [long]($_.Name -replace '^LightHostModern-build-', '') } -Descending |
-        Select-Object -First 1
-    if (!$latest) { throw 'Create a portable with Utilities/Build Dev.ps1 or pass PayloadDirectory.' }
-    $PayloadDirectory = $latest.FullName
+    $PayloadDirectory = Join-Path $repo 'out\stage'
+    if (!(Test-Path -LiteralPath $PayloadDirectory -PathType Container)) {
+        throw 'Stage the Windows runtime in out/stage or pass PayloadDirectory.'
+    }
 }
 $payload = (Resolve-Path -LiteralPath $PayloadDirectory).Path
 $root = Join-Path $repo 'out\test-profiles'

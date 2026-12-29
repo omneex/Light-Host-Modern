@@ -112,6 +112,7 @@ int main(int argc, char** argv)
         require(options[L"--mode"] == L"apply", "invalid_arguments");
         verifySignedArtifact(operation,artifact);
         require(parseVersion(artifact.version)>parseVersion(juce::String(LIGHTHOST_APP_VERSION).toWideCharPointer()),"downgrade_refused");
+        require(lightHostModern::RuntimeProfile::current().test, "manual_update_required");
         WindowsApply environment;
         environment.operation = operation; environment.package = package;
         environment.host = processHandle(static_cast<DWORD>(std::stoul(options[L"--host-pid"])), std::stoull(options[L"--host-created"]));
@@ -126,7 +127,7 @@ int main(int argc, char** argv)
             environment.installedProduct = msiProperty(database.value, L"ProductCode");
             require(!environment.installedProduct.empty(), "package_invalid");
         }
-        require(!lightHostModern::RuntimeProfile::current().test || environment.portable,"distribution_mismatch");
+        require(environment.portable, "distribution_mismatch");
         require(detectDistribution(environment.hostExecutable) == artifact.distribution, "distribution_mismatch");
         const auto uiRelative=processPath(environment.ui.value).lexically_relative(environment.hostExecutable.parent_path());
         require(!uiRelative.empty() && !uiRelative.is_absolute() && *uiRelative.begin()==L"WinUI", "process_mismatch");
