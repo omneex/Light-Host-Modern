@@ -24,6 +24,19 @@ juce::var isolatedChange(IsolatedHostFixture &host, const char *command,
     REQUIRE(result["status"].toString() == "ok");
     return result;
 }
+juce::var scanScenarioPlugin(IsolatedHostFixture &host, const std::filesystem::path &fixture)
+{
+    isolatedChange(host, "begin-plugin-scan");
+    isolatedChange(host, "scan-plugin-path", makeJsonArray({juce::String(fixture.c_str())}));
+    isolatedWait([&] { return !static_cast<bool>(host.request("plugin-scan-status")["active"]); });
+    const auto snapshot = host.snapshot();
+    const auto *known = snapshot["knownPluginList"].getArray();
+    REQUIRE(known != nullptr);
+    REQUIRE_FALSE(known->isEmpty());
+    const auto id = (*known)[0]["knownId"];
+    REQUIRE_FALSE(id.toString().isEmpty());
+    return id;
+}
 void isolatedOperating(IsolatedHostFixture &host, juce::var request)
 {
     auto snapshot = host.snapshot();
@@ -67,16 +80,7 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
     const auto binary = resolveTestBinaryPaths();
     REQUIRE(std::filesystem::exists(binary.scenarioPluginVst3));
     host.start();
-    isolatedChange(host, "begin-plugin-scan");
-    isolatedChange(host, "scan-plugin-path",
-                   makeJsonArray({juce::String(binary.scenarioPluginVst3.c_str())}));
-    isolatedWait([&] { return !static_cast<bool>(host.request("plugin-scan-status")["active"]); });
-    auto snapshot = host.snapshot();
-    auto *known = snapshot["knownPluginList"].getArray();
-    REQUIRE(known != nullptr);
-    REQUIRE_FALSE(known->isEmpty());
-    const auto knownId = (*known)[0]["knownId"];
-    REQUIRE_FALSE(knownId.toString().isEmpty());
+    const auto knownId = scanScenarioPlugin(host, binary.scenarioPluginVst3);
     isolatedChange(host, "add-known-plugin", makeJsonArray({knownId}));
     const auto id = isolatedPlugin(host)["instanceId"];
     isolatedChange(host, "rename-plugin", makeJsonArray({id, "Isolated test voice"}));
@@ -109,6 +113,7 @@ TEST_CASE("Isolated plugin capture and worker recovery survive restart", "[integ
     lock.value = CreateFileW(captures[0].c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
     REQUIRE(lock.value != INVALID_HANDLE_VALUE);
+    juce::var snapshot;
     for (const auto *command : {"flush-session", "restart-host", "quit-host"})
     {
         juce::Array<juce::var> args;
@@ -230,11 +235,7 @@ TEST_CASE("Duplicate plugin returns an IPC error when the Chain canvas is full",
     host.stop();
     host.start();
     REQUIRE(host.snapshot()["operating"]["mode"].toString() == "chain");
-    isolatedChange(host, "begin-plugin-scan");
-    isolatedChange(host, "scan-plugin-path", makeJsonArray({juce::String(binary.scenarioPluginVst3.c_str())}));
-    isolatedWait([&] { return !static_cast<bool>(host.request("plugin-scan-status")["active"]); });
-    const auto known = host.snapshot()["knownPluginList"][0]["knownId"];
-    REQUIRE(known.toString().isNotEmpty());
+    const auto known = scanScenarioPlugin(host, binary.scenarioPluginVst3);
     isolatedChange(host, "add-known-plugin", makeJsonArray({known}));
     const auto id = isolatedPlugin(host)["instanceId"];
     REQUIRE(id.toString().isNotEmpty());

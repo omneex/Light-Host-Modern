@@ -202,8 +202,9 @@ IsolatedHostFixture::IsolatedHostFixture(std::wstring_view prefix, HostFixtureOp
     if (!isValidPrefix(prefix))
         throw std::invalid_argument("Profile prefix must contain 1-31 ASCII letters, digits, hyphens, or underscores.");
 
+    // Use a short default because the scanner adds nested temporary filenames.
     if (options_.profileRoot.empty())
-        options_.profileRoot = resolveRepoRoot() / L"out" / L"test-profiles";
+        options_.profileRoot = std::filesystem::temp_directory_path() / L"LightHostModernTests";
     if (options_.hostExecutable.empty())
         options_.hostExecutable = resolveTestBinaryPaths().hostExe;
 
@@ -213,8 +214,9 @@ IsolatedHostFixture::IsolatedHostFixture(std::wstring_view prefix, HostFixtureOp
 
     const juce::Uuid uuid;
     profileName_ = std::wstring(prefix) + L"-" + std::wstring(uuid.toString().toWideCharPointer());
-    directory_ = canonicalOrNormal(profileRoot_ / profileName_);
-    std::filesystem::create_directories(directory_);
+    directory_ = profileRoot_ / profileName_;
+    if (!std::filesystem::create_directory(directory_))
+        throw std::runtime_error("The isolated host profile directory already exists.");
 
     if (options_.autoStart)
         start({}, options_.startupTimeoutMs);
