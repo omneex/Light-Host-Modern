@@ -62,10 +62,15 @@ if($IncludeHardware){
         $env:LIGHTHOST_HOST_EXE=$previousHost
     }
     $previousHardware=$env:LIGHTHOST_HARDWARE_OUTPUT_DIRECTORY
+    $previousHost=$env:LIGHTHOST_HOST_EXE
     try {
         $env:LIGHTHOST_HARDWARE_OUTPUT_DIRECTORY=Join-Path $output 'hardware'
+        $env:LIGHTHOST_HOST_EXE=$hostPath
         RunExecutable 'hardware-validation' $integrationExe @('[hardware-validation]')
-    } finally {$env:LIGHTHOST_HARDWARE_OUTPUT_DIRECTORY=$previousHardware}
+    } finally {
+        $env:LIGHTHOST_HARDWARE_OUTPUT_DIRECTORY=$previousHardware
+        $env:LIGHTHOST_HOST_EXE=$previousHost
+    }
     $previousAudioBackends=$env:LIGHTHOST_ISOLATED_AUDIO_BACKENDS
     $previousAudioDevice=$env:LIGHTHOST_ISOLATED_AUDIO_ASIO_DEVICE
     $previousAudioOutput=$env:LIGHTHOST_ISOLATED_AUDIO_OUTPUT_DIRECTORY

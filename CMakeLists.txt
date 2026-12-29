@@ -389,7 +389,9 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/Source"
             "${LIGHTHOST_ASIO_INCLUDE_DIR}"
             ${LIGHTHOST_VST2_INCLUDE_DIRS})
-    target_compile_definitions(LightHostModernIntegrationHarness PUBLIC NOMINMAX)
+    target_compile_definitions(LightHostModernIntegrationHarness
+        PUBLIC NOMINMAX
+        PRIVATE "LIGHTHOST_TEST_SOURCE_DIR=L\"${CMAKE_CURRENT_SOURCE_DIR}\"")
     target_compile_options(LightHostModernIntegrationHarness PUBLIC /utf-8)
     target_link_libraries(LightHostModernIntegrationHarness
         PUBLIC

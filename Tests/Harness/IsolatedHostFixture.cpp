@@ -117,6 +117,10 @@ std::filesystem::path resolveRepoRoot()
     if (!envRoot.empty())
         return canonicalOrNormal(envRoot);
 
+    const std::filesystem::path sourceRoot(LIGHTHOST_TEST_SOURCE_DIR);
+    if (isRepoRootCandidate(sourceRoot))
+        return canonicalOrNormal(sourceRoot);
+
     for (const auto& seed : {currentExecutableDirectory(), std::filesystem::current_path()})
     {
         auto cursor = canonicalOrNormal(seed);
@@ -131,7 +135,7 @@ std::filesystem::path resolveRepoRoot()
         }
     }
 
-    return canonicalOrNormal(std::filesystem::current_path());
+    throw std::runtime_error("Could not find the LightHostModern source tree. Set LIGHTHOST_REPO_ROOT to the source directory.");
 }
 
 std::filesystem::path resolveTestBuildDirectory()
