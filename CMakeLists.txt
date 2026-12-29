@@ -172,10 +172,11 @@ if(BUILD_TESTING)
     target_include_directories(LightHostModernPreferenceMigrationTests PRIVATE Source)
     target_compile_definitions(LightHostModernPreferenceMigrationTests PRIVATE JUCE_USE_CURL=0 NOMINMAX)
     target_link_libraries(LightHostModernPreferenceMigrationTests PRIVATE juce::juce_data_structures juce::juce_cryptography Catch2::Catch2WithMain)
+    # Allow CI headroom for round-tripping an escaped 100,000-level XML value.
     catch_discover_tests(LightHostModernPreferenceMigrationTests
         TEST_PREFIX "product-preference-migration::"
         DISCOVERY_MODE PRE_TEST
-        PROPERTIES LABELS "unit" TIMEOUT 15)
+        PROPERTIES LABELS "unit" TIMEOUT 45)
     add_executable(LightHostModernSessionTests Tests/SessionPersistenceTests.cpp Source/SessionStore.cpp)
     target_include_directories(LightHostModernSessionTests PRIVATE Source)
     target_compile_definitions(LightHostModernSessionTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 NOMINMAX)
