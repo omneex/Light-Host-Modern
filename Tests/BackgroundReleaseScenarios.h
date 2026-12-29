@@ -10,7 +10,7 @@ namespace release = lightHostModern::backgroundRelease;
 
 inline std::string metadata(const std::string& tag = "v2.0.1")
 {
-    return "{\"tag_name\":\"" + tag + "\",\"html_url\":\"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/"
+    return "{\"tag_name\":\"" + tag + "\",\"html_url\":\"https://github.com/omneex/Light-Host-Modern/releases/tag/"
         + tag + "\",\"draft\":false,\"prerelease\":false}";
 }
 
@@ -43,7 +43,7 @@ TEST_CASE("Background release accepts only newer stable metadata from the exact 
     const auto valid = release::newerStableVersion(metadata(), L"2.0.0");
     REQUIRE(valid.has_value());
     REQUIRE(*valid == L"v2.0.1");
-    for (const auto* tag : {"v2.0.0", "v1.4.1", "v2.0.1-beta", "v2.00.1", "v2.0"})
+    for (const auto* tag : {"v2.0.0", "v1.4.1", "v2.0.1-beta", "v2.00.1", "v2.0", "V2.0.1", "2.0.1"})
         REQUIRE(!release::newerStableVersion(metadata(tag), L"2.0.0").has_value());
     for (const auto* field : {"draft", "prerelease"})
     {
@@ -53,7 +53,7 @@ TEST_CASE("Background release accepts only newer stable metadata from the exact 
         REQUIRE(!release::newerStableVersion(body, L"2.0.0").has_value());
     }
     auto wrongRepository = metadata();
-    wrongRepository.replace(wrongRepository.find("heide-oficial"), std::strlen("heide-oficial"), "unrelated-owner");
+    wrongRepository.replace(wrongRepository.find("omneex"), std::strlen("omneex"), "heide-oficial");
     REQUIRE(!release::newerStableVersion(wrongRepository, L"2.0.0").has_value());
     for (const auto& body : {std::string{}, std::string("{}"), std::string("{"),
             std::string("{\"tag_name\":\"v2.0.1\",\"draft\":\"false\",\"prerelease\":false}"),

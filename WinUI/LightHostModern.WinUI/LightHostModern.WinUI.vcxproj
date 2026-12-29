@@ -21,6 +21,8 @@
     <TargetFrameworkIdentifier>UAP</TargetFrameworkIdentifier>
     <TargetFrameworkVersion>v10.0</TargetFrameworkVersion>
     <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <EnableMsixTooling>true</EnableMsixTooling>
     <AppxPackageValidationEnabled>false</AppxPackageValidationEnabled>
     <WindowsAppSDKVerifyTransitiveDependencies>false</WindowsAppSDKVerifyTransitiveDependencies>
@@ -76,23 +78,27 @@
   <Import Project="..\LightHostModern.Output.props" />
 
   <PropertyGroup>
-    <NuGetPackageRoot Condition="'$(NuGetPackageRoot)'==''">$(UserProfile)\.nuget\packages\</NuGetPackageRoot>
+    <LightHostPackages>$(MSBuildThisFileDirectory)..\packages\</LightHostPackages>
   </PropertyGroup>
-  <Import Project="$(NuGetPackageRoot)microsoft.windows.cppwinrt\2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windows.cppwinrt\2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.props')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk\2.2.0\build\native\Microsoft.WindowsAppSDK.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk\2.2.0\build\native\Microsoft.WindowsAppSDK.props')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.base\2.0.4\build\native\Microsoft.WindowsAppSDK.Base.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.base\2.0.4\build\native\Microsoft.WindowsAppSDK.Base.props')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.foundation\2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.foundation\2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.props')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.interactiveexperiences\2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.interactiveexperiences\2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.props')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.winui\2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.props" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.winui\2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.props" Condition="Exists('$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.props" Condition="Exists('$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.props" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.props" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.props" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.props" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.props')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.props" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.props')" />
 
   <ItemDefinitionGroup>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
     <ClCompile>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <PrecompiledHeaderOutputFile>$(IntDir)pch.pch</PrecompiledHeaderOutputFile>
       <WarningLevel>Level4</WarningLevel>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)Generated Files\Pages;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Generated Files\Pages;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>%(AdditionalOptions) /bigobj /utf-8</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>
@@ -111,13 +117,11 @@
     </Link>
   </ItemDefinitionGroup>
 
-  <ItemGroup Condition="'$(WindowsPackageType)'!='None' and Exists('Package.appxmanifest')">
-    <AppxManifest Include="Package.appxmanifest">
-      <SubType>Designer</SubType>
-    </AppxManifest>
-  </ItemGroup>
   <ItemGroup>
-    <Manifest Include="app.manifest" />
+    <Manifest Include="$(IntDir)app.manifest" />
+    <AppxManifest Include="$(IntDir)Package.appxmanifest" />
+    <None Include="Package.appxmanifest.in" />
+    <None Include="app.manifest.in" />
     <None Include="packages.config" />
   </ItemGroup>
   <ItemGroup>
@@ -281,15 +285,33 @@
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windows.cppwinrt\2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windows.cppwinrt\2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk\2.2.0\build\native\Microsoft.WindowsAppSDK.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk\2.2.0\build\native\Microsoft.WindowsAppSDK.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.base\2.0.4\build\native\Microsoft.WindowsAppSDK.Base.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.base\2.0.4\build\native\Microsoft.WindowsAppSDK.Base.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.foundation\2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.foundation\2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.interactiveexperiences\2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.interactiveexperiences\2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.web.webview2\1.0.3719.77\build\native\Microsoft.Web.WebView2.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.web.webview2\1.0.3719.77\build\native\Microsoft.Web.WebView2.targets')" />
-  <Import Project="$(NuGetPackageRoot)microsoft.windowsappsdk.winui\2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.targets" Condition="Exists('$(NuGetPackageRoot)microsoft.windowsappsdk.winui\2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.targets" Condition="Exists('$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.Windows.ImplementationLibrary.1.0.250325.1\build\native\Microsoft.Windows.ImplementationLibrary.targets" Condition="Exists('$(LightHostPackages)Microsoft.Windows.ImplementationLibrary.1.0.250325.1\build\native\Microsoft.Windows.ImplementationLibrary.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.targets" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.targets" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.targets" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.Web.WebView2.1.0.3719.77\build\native\Microsoft.Web.WebView2.targets" Condition="Exists('$(LightHostPackages)Microsoft.Web.WebView2.1.0.3719.77\build\native\Microsoft.Web.WebView2.targets')" />
+  <Import Project="$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.targets" Condition="Exists('$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.targets')" />
   <Import Project="$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\AppxPackage\Microsoft.AppXPackage.Targets" Condition="'$(AppxPackage)'=='true' and Exists('$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\AppxPackage\Microsoft.AppXPackage.Targets')" />
-  <Target Name="RecordLightHostModernWinUIOutput" AfterTargets="Build">
-    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\Utilities\WinUI Output.ps1&quot; -Mode Record -Platform $(Platform) -Configuration $(Configuration)" />
-  </Target>
+  <ItemGroup>
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.props" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Windows.SDK.BuildTools.10.0.28000.1721\build\Microsoft.Windows.SDK.BuildTools.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Windows.ImplementationLibrary.1.0.250325.1\build\native\Microsoft.Windows.ImplementationLibrary.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.2.2.0\build\native\Microsoft.WindowsAppSDK.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.Base.2.0.4\build\native\Microsoft.WindowsAppSDK.Base.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.Foundation.2.1.0\build\native\Microsoft.WindowsAppSDK.Foundation.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.2.0.15\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.Web.WebView2.1.0.3719.77\build\native\Microsoft.Web.WebView2.targets" />
+    <LightHostRequiredImport Include="$(LightHostPackages)Microsoft.WindowsAppSDK.WinUI.2.2.1\build\native\Microsoft.WindowsAppSDK.WinUI.targets" />
+  </ItemGroup>
+  <Import Project="Runtime.targets" />
 </Project>

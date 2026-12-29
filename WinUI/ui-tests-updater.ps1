@@ -5,7 +5,6 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\Tests\HostProtocol.ps1"
-. "$PSScriptRoot\..\Utilities\Portable Layout.ps1"
 
 function Read-Json([string] $Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
 function Get-HexHash([string] $Path) {
@@ -84,13 +83,17 @@ if ($BaselineDirectory) {
     $sourcePayload = Join-Path $build 'LightHostModern_artefacts\Release'
     $launcher = Join-Path $sourcePayload 'LightHostModernLauncher.exe'
     $fixtureHelper = Join-Path $build 'test-fixtures\Release\LightHostModernUpdateHelperBaselineFixture.exe'
+    Test-NoReparseAncestors $fixtureHelper
     if (!(Test-Path -LiteralPath $fixtureHelper -PathType Leaf)) { throw 'Build the Release baseline helper fixture before running this test.' }
 }
 if ($baselineVersion -notmatch '^\d+\.\d+\.\d+$' -or [version]$version -le [version]$baselineVersion) {
     throw "The signed portable version ($version) must be newer than the baseline ($baselineVersion)."
 }
 $payloadFiles = @('LightHostModern.exe', 'LightHostModernScanner.exe', 'LightHostModernWorker.exe', 'LightHostModernUpdateHelper.exe')
-foreach ($file in @($launcher, (Join-Path $sourcePayload $uiRelative)) + @($payloadFiles | ForEach-Object { Join-Path $sourcePayload $_ })) {
+$requiredFiles = @($launcher) + @($payloadFiles | ForEach-Object { Join-Path $sourcePayload $_ })
+if ($BaselineDirectory) { $requiredFiles += (Join-Path $sourcePayload $uiRelative) }
+foreach ($file in $requiredFiles) {
+    Test-NoReparseAncestors $file
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing baseline file: $file" }
 }
 
@@ -104,11 +107,30 @@ if ($BaselineDirectory) {
     $staging = Join-Path $work 'BaselinePayload'
     New-Item -ItemType Directory -Path $staging -Force | Out-Null
     foreach ($name in $payloadFiles) { Copy-Item -LiteralPath (Join-Path $sourcePayload $name) -Destination $staging }
-    Copy-Item -LiteralPath (Join-Path $sourcePayload 'WinUI') -Destination $staging -Recurse
+    & msbuild (Join-Path $repo 'WinUI/LightHostModern.WinUI/LightHostModern.WinUI.vcxproj') -t:StageRuntime -p:Configuration=Release -p:Platform=x64 "-p:RuntimeStage=$staging"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not stage the built WinUI runtime for the disposable baseline.' }
     Copy-Item -LiteralPath $fixtureHelper -Destination (Join-Path $staging 'LightHostModernUpdateHelper.exe') -Force
     @{version=$baselineVersion} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $staging 'release-info.json') -Encoding UTF8
-    $layout = New-VersionedPortable $staging $install $launcher
-    $payload = Join-Path $install ("versions\" + $layout.initial.id)
+
+    $items = @(Get-ChildItem -LiteralPath $staging -Force -Recurse | Sort-Object FullName)
+    if (@($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) {
+        throw 'The staged baseline contains a reparse point.'
+    }
+    $files = @($items | Where-Object { !$_.PSIsContainer } | ForEach-Object {
+        [ordered]@{ path=$_.FullName.Substring($staging.Length + 1).Replace('\','/'); size=$_.Length; sha256=(Get-HexHash $_.FullName) }
+    })
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $inventory = Join-Path $staging 'payload-manifest.json'
+    [IO.File]::WriteAllText($inventory, ([ordered]@{ formatVersion=1; version=$baselineVersion; platform='x64'; files=$files } | ConvertTo-Json -Depth 6), $utf8)
+    $inventoryHash = Get-HexHash $inventory
+    $id = "$baselineVersion-$($inventoryHash.Substring(0,24))"
+    $layout = [ordered]@{ formatVersion=1; launcherVersion=1; initial=[ordered]@{ id=$id; inventoryHash=$inventoryHash } }
+    $payload = Join-Path $install ("versions\" + $id)
+    New-Item -ItemType Directory -Path (Split-Path $payload) -Force | Out-Null
+    Copy-Item -LiteralPath $staging -Destination $payload -Recurse
+    Copy-Item -LiteralPath $launcher -Destination (Join-Path $install 'LightHostModern.exe')
+    Copy-Item -LiteralPath (Join-Path $staging 'release-info.json') -Destination $install
+    [IO.File]::WriteAllText((Join-Path $install 'portable-layout.json'), ($layout | ConvertTo-Json -Depth 4), $utf8)
 }
 $launcher = Join-Path $install 'LightHostModern.exe'
 $profiles = Join-Path $work 'Profiles'
@@ -224,7 +246,7 @@ function Scenario([string] $Name, [int] $Delay, [bool] $Corrupt, [scriptblock] $
             try { $byte = $file.ReadByte(); $file.Position = 0; $file.WriteByte($byte -bxor 1) } finally { $file.Dispose() }
         }
         [ordered]@{
-            tag_name = "v$version"; html_url = "https://github.com/heide-oficial/Light-Host-Modern/releases/tag/v$version"
+            tag_name = "v$version"; html_url = "https://github.com/omneex/Light-Host-Modern/releases/tag/v$version"
             reportedCurrentVersion = $baselineVersion; localPackage = $sourceZip; chunkDelayMs = $Delay
             assets = @(@{ name = $zipName; size = $artifact.size; digest = $artifact.digest
                 browser_download_url = "https://github.com/heide-oficial/Light-Host-Modern/releases/download/v$version/$zipName" })

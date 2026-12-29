@@ -4,7 +4,8 @@ param(
     [switch]$IncludeUi,
     [switch]$IncludeHardware,
     [string]$AsioDevice='',
-    [string]$PackageDirectory=''
+    [string]$PackageDirectory='',
+    [string]$PackageSourceSha=''
 )
 $ErrorActionPreference='Stop'
 $hostPath=(Resolve-Path -LiteralPath $HostExecutable).Path
@@ -88,5 +89,8 @@ if($IncludeHardware){
         $env:LIGHTHOST_HOST_EXE=$previousHost
     }
 }
-if($PackageDirectory){Run PackageInspectionTests.ps1 @('-PackageDirectory',[IO.Path]::GetFullPath($PackageDirectory))}
+if($PackageDirectory){
+    if(!$PackageSourceSha){throw 'Provide -PackageSourceSha for package inspection.'}
+    Run DistributionInspection.ps1 @('-PackageDirectory',[IO.Path]::GetFullPath($PackageDirectory),'-SourceSha',$PackageSourceSha)
+}
 if(@($results|Where-Object {!$_.passed}).Count){exit 1}

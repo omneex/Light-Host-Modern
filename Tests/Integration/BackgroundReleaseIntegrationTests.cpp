@@ -10,7 +10,7 @@ void releaseFixture(const std::filesystem::path &path, const char *version)
 {
     std::ofstream stream(path, std::ios::binary | std::ios::trunc);
     stream << "{\"tag_name\":\"" << version
-           << "\",\"html_url\":\"https://github.com/heide-oficial/Light-Host-Modern/releases/tag/" << version
+           << "\",\"html_url\":\"https://github.com/omneex/Light-Host-Modern/releases/tag/" << version
            << "\",\"draft\":false,\"prerelease\":false}";
     REQUIRE(stream.good());
 }
@@ -72,9 +72,13 @@ TEST_CASE("Background release checks respect preference and per-run deduplicatio
     const auto binary = resolveTestBinaryPaths();
     const auto repo = std::filesystem::weakly_canonical(binary.repoRoot);
     const auto hostPath = std::filesystem::weakly_canonical(binary.hostExe);
-    const auto relative = hostPath.lexically_relative(repo);
-    REQUIRE_FALSE(relative.empty());
-    REQUIRE(*relative.begin() != L"..");
+    const auto build = std::filesystem::weakly_canonical(binary.buildDir);
+    const auto isUnder = [&](const std::filesystem::path& root)
+    {
+        const auto relative = hostPath.lexically_relative(root);
+        return !relative.empty() && *relative.begin() != L"..";
+    };
+    REQUIRE((isUnder(repo) || isUnder(build)));
     REQUIRE(hostPath.filename() == L"LightHostModern.exe");
     const auto profileRoot = repo / L"out/test-profiles";
     REQUIRE_FALSE(pathContainsReparsePoint(profileRoot));

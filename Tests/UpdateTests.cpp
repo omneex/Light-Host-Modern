@@ -355,27 +355,27 @@ TEST_CASE("Interrupted transfer and cancellation delete only their own partial",
     }
     Bytes broken(bytes);
     broken.failAt = 1000;
-    expectError("network_failed", [&] { download(artifact, parent, cancel, {}, &broken); });
+    expectError("network_failed", [&] { download(broken, artifact, parent, cancel); });
     REQUIRE(!std::filesystem::exists(parent / (artifact.name + L".partial")));
     REQUIRE(std::filesystem::file_size(unrelated) == 4);
 
     Bytes cancelled(bytes);
     expectError("cancelled", [&] {
-        download(artifact, parent, cancel, [&](Progress p) {
+        download(cancelled, artifact, parent, cancel, [&](Progress p) {
             if (p.received)
                 cancel = true;
-        }, &cancelled);
+        });
     });
     REQUIRE(!std::filesystem::exists(parent / artifact.name));
     REQUIRE(!std::filesystem::exists(parent / (artifact.name + L".partial")));
 
     cancel = false;
     Bytes valid(bytes);
-    const auto result = download(artifact, parent, cancel, {}, &valid);
+    const auto result = download(valid, artifact, parent, cancel);
     REQUIRE(fileDigest(result) == normalizedDigest(artifact.digest));
 
     Bytes duplicate(bytes);
-    expectError("operation_conflict", [&] { download(artifact, parent, cancel, {}, &duplicate); });
+    expectError("operation_conflict", [&] { download(duplicate, artifact, parent, cancel); });
     REQUIRE(fileDigest(result) == normalizedDigest(artifact.digest));
 }
 
